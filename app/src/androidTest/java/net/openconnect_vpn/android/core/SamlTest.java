@@ -158,6 +158,9 @@ public class SamlTest {
                     assertTrue(c.getCookie().contains("authcookie=fixture"));
                     int tunnel = c.makeCSTPConnection();
                     assertEquals(c.messages.toString(), 0, tunnel);
+                    assertFalse(c.messages.toString().contains("private-marker"));
+                    assertEquals("*.skip.example.org\nport.example.org:443\n",
+                            c.getIPInfo().CSTPOptions.get(DestinationRules.POLICY));
                     assertTrue(c.messages.toString().contains("Android HIP report submitted"));
                     // Mock closes the HTTPS tunnel immediately, with the network still up.
                     if (round <= 2) {

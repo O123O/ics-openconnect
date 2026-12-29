@@ -23,11 +23,16 @@ Uninstalling removes local profiles and saved sessions.
 - Select apps to include or exclude from the VPN.
 - On Android 13 or newer, optionally route exact domains, wildcards, IPs and
   subnets alongside VPN DNS, `10.0.0.0/8` and advertised private networks.
+  Enable **Split DNS** to use phone DNS for unmatched UDP queries.
+  **Respect gateway domain exclusions** optionally skips dynamic routes
+  for names excluded on all ports without changing DNS or fixed routes.
   Domain matching depends on visible VPN DNS replies. Encrypted DNS may
   bypass matching, and sites sharing an IP share a route.
 - Remember a server-issued portal ticket for a fixed period, initially 12 hours.
   Clear it in the profile or disable the feature. Server policy may require
   earlier sign-in. Automatic reconnect retries for up to five minutes.
+- **Battery-saving heartbeat** optionally checks idle GlobalProtect connections
+  every 30 seconds. The default is 10 seconds for faster failure detection.
 
 Use split tunneling only where permitted. Read the [authentication boundaries](GP-SAML.md#authentication-boundaries)
 before use. Keep diagnostic logs, configuration files and login URLs private.

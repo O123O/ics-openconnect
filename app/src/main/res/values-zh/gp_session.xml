@@ -15,4 +15,6 @@
         <item>12 小时</item>
         <item>24 小时</item>
     </string-array>
+    <string name="gp_battery">省电心跳</string>
+    <string name="gp_battery_hint">空闲时每 30 秒检测一次连接，默认每 10 秒一次。检测断线需要更长时间。自定义 DPD 超时优先。重新连接后生效。</string>
 </resources>

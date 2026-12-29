@@ -36,7 +36,7 @@ The default is off. No company domains are preconfigured.
 This mode overrides the profile's split tunnel mode. It applies within
 the per-app selection. The VPN carries the following destinations.
 
-- VPN DNS servers and all DNS queries the system sends to them
+- VPN DNS servers, subject to the **Split DNS** setting below
 - `10.0.0.0/8` and gateway-advertised private prefixes inside
   `172.16.0.0/12`, `192.168.0.0/16` and `fc00::/7`
 - Additional IPs, networks and addresses learned from matching DNS replies
@@ -47,10 +47,12 @@ Only use this mode when the VPN administrator permits split tunneling.
 
 The client matches outgoing UDP DNS queries to replies from the configured
 VPN resolvers, follows CNAMEs and adds A or AAAA routes before delivering
-the answer. It replaces the Android TUN interface when routes change while
+the answer. If a VPN alias expires while its address lookup is in flight,
+the app drops the late answer so Android can retry. It replaces the Android TUN interface when routes change while
 keeping the authenticated GlobalProtect connection. Applications can see
 network changes. Learned addresses expire according to TTL (1 second to
-24 hours), checked about every 15 seconds while the tunnel runs. At 512
+24 hours). The client groups removals into 15-second intervals and schedules
+the next check only while learned routes exist. At 512
 active learned addresses the app drops replies that would exceed the limit
 and displays a warning. Learned routes are never written to disk.
 
@@ -58,6 +60,63 @@ This is best-effort IP routing. All sites sharing a learned IP use its route.
 Cached answers, direct IP connections, encrypted DNS, TCP DNS, fragmented
 packets and other resolvers can bypass matching. Use explicit prefixes for
 destinations that must always use the VPN.
+
+### Gateway domain exclusions
+
+Enable **Respect gateway domain exclusions** under **Destination rules** and
+reconnect to let the gateway exclude names from dynamic VPN routing. It is
+off by default. The app reads up to 512 members of the GlobalProtect
+`exclude-split-tunneling-domain` list. Exact names and leading wildcards
+such as `*.example.org` can optionally end in `:*`. Android routes by IP,
+so entries for specific ports such as `:443` are skipped. The connection
+log reports a count for unsupported entries.
+
+An excluded name or CNAME target does not add a VPN route. The DNS choice
+still follows **Split DNS** below. Fixed routes, VPN DNS addresses and
+IPs already routed for another matching name stay on the VPN. When exclusions
+change on reconnect, existing dynamic IP routes remain until their DNS
+TTL expires to protect cached addresses. New answers follow the new policy.
+
+### Split DNS
+
+Enable **Destination rules → Route selected destinations → Split DNS** and
+reconnect. This switch is per profile and defaults to off, preserving VPN DNS
+for all system lookups from apps using the VPN.
+
+With the switch on, matching domains and aliases learned from their DNS
+answers use the VPN resolver. The app installs a gateway search suffix
+only if a wildcard covers all names beneath that suffix. For example, add
+`*.example.org` to allow automatic expansion of short names under
+`example.org`. Other standard UDP DNS questions addressed to
+the configured VPN resolvers use Android’s resolver on the current non-VPN
+network. Failures on that path are not retried through the VPN. The app does
+not save query names to disk. The phone network's DNS provider can see
+unmatched names. Include all internal names in **VPN domains**, including the
+root domain if needed. With an empty domain list every eligible query goes to
+phone DNS. IP rules alone cannot match a name before its address is known.
+
+This setting affects ordinary unfragmented UDP DNS on port 53. It cannot
+split TCP DNS, encrypted DNS, custom resolvers or cached answers. A DNS
+response too large for the tunnel, or a truncated response from the phone
+resolver, returns a lookup error. Existing IP routes and app selection still
+apply regardless of which resolver answered.
+
+## Battery and idle connections
+
+Enable **GlobalProtect session → Battery-saving heartbeat** and reconnect
+to change the idle probe interval from 10 to 30 seconds for ESP and HTTPS.
+A valid positive **Override DPD timeout** takes priority. Blank or invalid
+values leave the selected heartbeat in effect. With the 30-second setting,
+detecting an idle dead peer can take about 75 seconds, followed by up to
+five seconds of ESP probes before HTTPS fallback. If idle connections drop or
+ESP frequently falls back to HTTPS, turn the switch off and reconnect.
+
+The Status and Log screens request traffic statistics only while visible
+and connected. The separate DNS keepalive uses a resolver installed in the
+VPN tunnel. The app skips this alarm when the client is outside the per-app
+VPN, when DNS uses the uplink, or when Split DNS would send the probe to
+phone DNS. Network loss cancels the alarm. The app updates the resolver
+and interval after reconnect. Gateways can still disconnect idle sessions.
 
 ## Authentication boundaries
 
@@ -124,6 +183,8 @@ a packet to the newly routed address.
     trap 'adb shell appops set net.openconnect_vpn.android.gpsaml ACTIVATE_VPN default' EXIT
     adb shell appops set net.openconnect_vpn.android.gpsaml ACTIVATE_VPN allow
     python3 misc/test-saml.py --routes
+    # Requires working network DNS for example.com on the emulator.
+    python3 misc/test-saml.py --split-dns
 )
 ```
 

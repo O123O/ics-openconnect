@@ -48,7 +48,6 @@ import net.openconnect_vpn.android.api.GrantPermissionsActivity;
 import net.openconnect_vpn.android.core.VPNLog.LogArrayAdapter;
 import net.openconnect_vpn.android.fragments.FeedbackFragment;
 
-import java.net.InetAddress;
 import java.util.Date;
 import java.util.Locale;
 
@@ -76,8 +75,7 @@ public class OpenVpnService extends VpnService {
 	private DeviceStateReceiver mDeviceStateReceiver;
 	private SharedPreferences mPrefs;
 
-	private KeepAlive mKeepAlive;
-	private int mIdleTimeout;
+	private KeepAlive.Controller keepAlives;
 
 	private final IBinder mBinder = new LocalBinder();
 
@@ -85,7 +83,7 @@ public class OpenVpnService extends VpnService {
 	private int mStartId;
 
 	private Thread mVPNThread;
-	private OpenConnectManagementThread mVPN;
+	private volatile OpenConnectManagementThread mVPN;
 
 	private UserDialog mDialog;
 	private Context mDialogContext;
@@ -142,9 +140,7 @@ public class OpenVpnService extends VpnService {
 	@Override
 	public void onDestroy() {
 		killVPNThread(true);
-		if (mDeviceStateReceiver != null) {
-			this.unregisterReceiver(mDeviceStateReceiver);
-		}
+		unregisterReceivers();
 		mVPNLog.saveToFile(getCacheDir().getAbsolutePath() + "/logdata.ser");
 	}
 
@@ -189,62 +185,21 @@ public class OpenVpnService extends VpnService {
 		mDeviceStateReceiver = new DeviceStateReceiver(management, mPrefs,
 				!"gp".equals(profile.mPrefs.getString("vpn_protocol", "")) ||
 				profile.mPrefs.getBoolean(GpSession.AUTO, true));
+		keepAlives = new KeepAlive.Controller(this, mDeviceStateReceiver);
 		if (android.os.Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
 			registerReceiver(mDeviceStateReceiver, filter, Context.RECEIVER_EXPORTED);
 		else
 			registerReceiver(mDeviceStateReceiver, filter);
 	}
 
-	@SuppressLint("UnspecifiedRegisterReceiverFlag")
-    private synchronized void registerKeepAlive() {
-		String DNSServer = "8.8.8.8";
-		try {
-			String dns = ipInfo.DNS.get(0);
-			if (InetAddress.getByName(dns) != null) {
-				DNSServer = dns;
-			}
-		} catch (IndexOutOfBoundsException e) {
-			/* empty DNS server list */
-		} catch (Exception e) {
-			Log.i(TAG, "server DNS IP is bogus, falling back to " + DNSServer + " for KeepAlive", e);
-		}
-
-		// set to 40% of the server's idle timeout value, to buy a little margin in case
-		// the first 1-2 attempts fail
-		int idle = this.mIdleTimeout;
-		if (idle < 60 || idle > 7200)
-			idle = 1800;
-		idle = idle * 4 / 10;
-		Log.d(TAG, "calculated KeepAlive interval: " + idle + " seconds");
-
-		IntentFilter filter = new IntentFilter(KeepAlive.ACTION_KEEPALIVE_ALARM);
-		mKeepAlive = new KeepAlive(idle, DNSServer, mDeviceStateReceiver);
-		if (android.os.Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-			registerReceiver(mKeepAlive, filter, Context.RECEIVER_NOT_EXPORTED);
-		else
-			registerReceiver(mKeepAlive, filter);
-		mKeepAlive.start(this);
-	}
-
 	private void unregisterReceivers() {
-		try {
-			if (mDeviceStateReceiver != null) {
-				unregisterReceiver(mDeviceStateReceiver);
-			}
-			mDeviceStateReceiver = null;
-		} catch (IllegalArgumentException iae) {
-			// catch "Receiver not registered" error
-			Log.w(TAG, "can't unregister DeviceStateReceiver", iae);
+		if (keepAlives != null) {
+			keepAlives.close();
+			keepAlives = null;
 		}
-
-		try {
-			if (mKeepAlive != null) {
-				mKeepAlive.stop(this);
-				unregisterReceiver(mKeepAlive);
-			}
-			mKeepAlive = null;
-		} catch (IllegalArgumentException iae) {
-			Log.w(TAG, "can't unregister KeepAlive", iae);
+		if (mDeviceStateReceiver != null) {
+			unregisterReceiver(mDeviceStateReceiver);
+			mDeviceStateReceiver = null;
 		}
 	}
 
@@ -402,12 +357,6 @@ public class OpenVpnService extends VpnService {
 				sendBroadcast(vpnstatus, permission.ACCESS_NETWORK_STATE);
 
 				updateNotification();
-
-				if (mConnectionState == OpenConnectManagementThread.STATE_CONNECTED &&
-						mKeepAlive == null) {
-					registerKeepAlive();
-					FeedbackFragment.recordUse(getApplicationContext(), true);
-				}
 			}
 		});
 	}
@@ -459,6 +408,7 @@ public class OpenVpnService extends VpnService {
 		if (state == OpenConnectManagementThread.STATE_CONNECTED &&
 				mConnectionState != OpenConnectManagementThread.STATE_CONNECTED) {
 			startTime = new Date();
+			mHandler.post(() -> FeedbackFragment.recordUse(getApplicationContext(), true));
 		}
 		mConnectionState = state;
 		wakeUpActivity();
@@ -473,9 +423,8 @@ public class OpenVpnService extends VpnService {
 	}
 
 	public void requestStats() {
-		if (mVPN != null) {
-			mVPN.requestStats();
-		}
+		OpenConnectManagementThread vpn = mVPN;
+		if (vpn != null) vpn.requestStats();
 	}
 
 	public synchronized void setStats(VPNStats stats) {
@@ -489,10 +438,14 @@ public class OpenVpnService extends VpnService {
 		return mStats;
 	}
 
-	public synchronized void setIPInfo(LibOpenConnect.IPInfo ipInfo, String serverName, int idleTimeout) {
+	synchronized void setIPInfo(OpenConnectManagementThread source, LibOpenConnect.IPInfo ipInfo,
+			String serverName, int idleTimeout, String resolver) {
+		if (source != mVPN) return;
 		this.ipInfo = ipInfo;
 		this.serverName = serverName;
-		this.mIdleTimeout = idleTimeout;
+		mHandler.post(() -> {
+			if (source == mVPN && keepAlives != null) keepAlives.configure(resolver, idleTimeout);
+		});
 	}
 
 	public LogArrayAdapter getArrayAdapter(Context context) {

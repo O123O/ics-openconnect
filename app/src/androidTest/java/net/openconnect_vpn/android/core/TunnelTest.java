@@ -17,7 +17,9 @@ public class TunnelTest {
     private final Context ctx = InstrumentationRegistry.getInstrumentation().getTargetContext();
     private OpenVpnService service;
     private ParcelFileDescriptor tun;
-    private int replacements;
+    private int replacements, expiryChecks;
+    private SplitDns split;
+    private boolean splitEnabled;
 
     private final class Client extends LibOpenConnect {
         final DestinationRules rules = rules();
@@ -28,17 +30,42 @@ public class TunnelTest {
             rules.apply(b);
             ParcelFileDescriptor old = tun;
             tun = b.establish();
+            if (split != null) split.attach(tun, 1400);
             try {
                 return tun != null && setupTunFD(tun.getFd()) == 0;
             } finally { if (old != null) old.close(); }
         }
         public int onDnsPacket(byte[] packet, int udp, boolean incoming) {
-            if (!rules.observe(packet, udp, incoming, SystemClock.elapsedRealtime())) return DestinationRules.DELIVER;
+            int action = rules.inspect(packet, udp, incoming, SystemClock.elapsedRealtime(), split);
+            if (packet == null) expiryChecks++;
+            if (packet == null || action == DestinationRules.REBUILD) rules.armExpiry(this);
+            if (action != DestinationRules.REBUILD) return action;
             replacements++;
             try { return install() ? DestinationRules.DELIVER : DestinationRules.STOP; } catch (Exception e) { throw new AssertionError(e); }
         }
         public int onProcessAuthForm(AuthForm form) { return 1; }
         public void onProgress(int level, String text) {}
+    }
+
+    private void outsideLookup() throws Exception {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setSoTimeout(7000);
+            byte[] query = dns("example.com", false, 1);
+            socket.send(new DatagramPacket(query, query.length, InetAddress.getByName(DNS), 53));
+            DatagramPacket reply = new DatagramPacket(new byte[2048], 2048);
+            socket.receive(reply);
+            assertEquals(DNS, reply.getAddress().getHostAddress());
+            assertEquals(53, reply.getPort());
+            org.xbill.DNS.Message msg = new org.xbill.DNS.Message(
+                    java.util.Arrays.copyOf(reply.getData(), reply.getLength()));
+            assertEquals(1234, msg.getHeader().getID());
+            assertEquals("example.com.", msg.getQuestion().getName().toString());
+            assertEquals(0, msg.getRcode());
+            assertTrue(msg.getHeader().getCount(org.xbill.DNS.Section.ANSWER) > 0);
+            boolean mockAnswer = msg.getSection(org.xbill.DNS.Section.ANSWER).stream()
+                    .anyMatch(record -> record.rdataToString().equals(HOST));
+            assertEquals(!splitEnabled, mockAnswer);
+        }
     }
 
     @Test public void tunnelSwap() throws Exception {
@@ -63,11 +90,16 @@ public class TunnelTest {
             assertEquals(0, client.parseURL("https://127.0.0.1:18443"));
             assertEquals(0, GpSession.authenticate(client, new String[]{"alice","gateway-ticket",null}, true, new String[3]));
             assertEquals(0, client.makeCSTPConnection());
+            splitEnabled = "true".equals(InstrumentationRegistry.getArguments().getString("splitDns"));
+            if (splitEnabled) split = new SplitDns(ctx);
             assertTrue(client.install());
             DestinationRules.watchDns(client);
+            // A due timer must fire once and disarm while no addresses are installed.
+            DestinationRules.scheduleExpiry(client, SystemClock.elapsedRealtime() + 100);
             FutureTask<Boolean> traffic = new FutureTask<>(() -> {
                 try {
                     Thread.sleep(500);
+                    outsideLookup();
                     try (DatagramSocket socket = new DatagramSocket()) {
                         socket.setSoTimeout(5000);
                         byte[] query = dns("gpu.example.org", false, 1);
@@ -77,6 +109,7 @@ public class TunnelTest {
                         assertEquals(DNS, reply.getAddress().getHostAddress());
                     }
                     Thread.sleep(300);
+                    outsideLookup();
                     try (DatagramSocket socket = new DatagramSocket()) {
                         socket.send(new DatagramPacket(new byte[]{42}, 1, InetAddress.getByName(HOST), 12345));
                     }
@@ -87,9 +120,11 @@ public class TunnelTest {
             new Thread(traffic).start();
             client.mainloop(-1, 10);
             assertTrue(traffic.get(8, TimeUnit.SECONDS));
+            assertEquals(1, expiryChecks);
             assertEquals(1, replacements);
             assertTrue(client.rules.covers(InetAddress.getByName(HOST)));
         } finally {
+            if (split != null) split.close();
             if (tun != null) tun.close();
             client.destroy();
             ctx.unbindService(binding);

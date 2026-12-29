@@ -43,6 +43,20 @@ public class AppRoutingTest {
             assertNotNull(service);
             prefs.edit().clear().apply();
             assertTrue(AppRouting.apply(prefs, ctx.getPackageManager(), service.new Builder()));
+            VpnProfile testProfile = new VpnProfile(prefs, "00000000-0000-0000-0000-000000000002", "test");
+            OpenConnectManagementThread vpn = new OpenConnectManagementThread(ctx, testProfile, service);
+            org.infradead.libopenconnect.LibOpenConnect.IPInfo ip =
+                    new org.infradead.libopenconnect.LibOpenConnect.IPInfo();
+            ip.addr = DestinationRulesTest.CLIENT;
+            ip.MTU = 1400;
+            ip.DNS.add(DestinationRulesTest.DNS);
+            prefs.edit().putString("split_tunnel_mode", "on_uplink_dns")
+                    .putString("split_tunnel_networks", "10.0.0.0/8").apply();
+            assertNull(vpn.configureTunnel(service.new Builder(), ip));
+            prefs.edit().putString("split_tunnel_mode", "on_vpn_dns").apply();
+            assertEquals(DestinationRulesTest.DNS, vpn.configureTunnel(service.new Builder(), ip));
+            ip.DNS.clear();
+            assertNull(vpn.configureTunnel(service.new Builder(), ip));
             for (String mode : new String[]{AppRouting.ONLY, AppRouting.EXCEPT}) {
                 prefs.edit().clear().putString(AppRouting.MODE, mode).apply();
                 assertFalse(AppRouting.apply(prefs, ctx.getPackageManager(), service.new Builder()));
@@ -82,14 +96,6 @@ public class AppRoutingTest {
             assertEquals("12", profile.mPrefs.getString(GpSession.HOURS, ""));
             assertTrue(profile.mPrefs.getBoolean(GpSession.LAST, false));
             assertTrue(profile.mPrefs.getBoolean(GpSession.AUTO, false));
-            assertFalse(profile.mPrefs.getBoolean(DestinationRules.ACTIVE, true));
-            item("Route selected destinations").click();
-            item("VPN domains").click();
-            UiObject2 domain = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 3000);
-            domain.setText("*.example.org, example.org");
-            device.findObject(By.res("android", "button1")).click();
-            item("*.example.org");
-            assertEquals("*.example.org, example.org", profile.mPrefs.getString(DestinationRules.DOMAINS, ""));
             item("Per-app VPN").click();
             item("Only selected apps").click();
             UiObject2 save = device.wait(Until.findObject(By.res("android", "button1")), 3000);
@@ -110,6 +116,28 @@ public class AppRoutingTest {
             device.findObject(By.res("android", "button1")).click();
             item("All except selected apps (2 selected)");
             assertEquals(AppRouting.EXCEPT, profile.mPrefs.getString(AppRouting.MODE, ""));
+            assertFalse(profile.mPrefs.getBoolean(DestinationRules.ACTIVE, true));
+            item("Route selected destinations").click();
+            assertFalse(profile.mPrefs.getBoolean(DestinationRules.SPLIT_DNS, true));
+            item("Split DNS").click();
+            UiObject2 list = device.findObject(By.res("android", "list"));
+            list.scroll(androidx.test.uiautomator.Direction.DOWN, 0.35f);
+            assertFalse(profile.mPrefs.getBoolean(DestinationRules.EXCLUSIONS, true));
+            item("Respect gateway domain exclusions").click();
+            item("VPN domains").click();
+            assertTrue(profile.mPrefs.getBoolean(DestinationRules.EXCLUSIONS, false));
+            assertTrue(profile.mPrefs.getBoolean(DestinationRules.SPLIT_DNS, false));
+            UiObject2 domain = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 3000);
+            domain.setText("*.example.org, example.org");
+            device.findObject(By.res("android", "button1")).click();
+            item("*.example.org");
+            assertEquals("*.example.org, example.org", profile.mPrefs.getString(DestinationRules.DOMAINS, ""));
+            list.scroll(androidx.test.uiautomator.Direction.DOWN, 0.65f);
+            device.waitForIdle();
+            assertFalse(profile.mPrefs.getBoolean("gp_battery", true));
+            item("Battery-saving heartbeat").click();
+            device.waitForIdle();
+            assertEquals(30, OpenConnectManagementThread.heartbeatSeconds(profile.mPrefs));
         } finally {
             inst.runOnMainSync(editor::finish);
             inst.waitForIdleSync();

@@ -114,7 +114,12 @@ public class VPNLog {
 
 	static boolean sensitive(String message) {
 		String line = message.toLowerCase(java.util.Locale.ROOT);
-		return line.contains("cookie:") || line.contains("cookie=") || line.contains("token=")
+		return line.contains("ipv4: ") || line.contains("ipv6: ") || line.contains("domain: ")
+				|| line.contains("dns: ") || line.contains("route: ") || line.contains("got unexpected http response:")
+				|| line.contains("globalprotect config tag") || line.contains("globalprotect login returned")
+				|| line.contains("esp encryption type") || line.contains("esp authentication type")
+				|| line.contains("esp: spi") || line.contains("prelogin form ") || line.contains("challenge form ")
+				|| line.contains("cookie:") || line.contains("cookie=") || line.contains("token=")
 				|| line.contains("globalprotectcallback:") || line.contains("samlrequest")
 				|| line.contains("response was:") || line.contains("saml-request")
 				|| line.contains("samlresponse") || line.contains("passwd=");

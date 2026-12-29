@@ -58,6 +58,7 @@ public abstract class VPNConnector {
 	private Handler mStatsHandler;
 	private Runnable mStatsRunnable;
 	private int mStatsCount = 0;
+	private boolean statsVisible, polling;
 
 	public abstract void onUpdate(OpenVpnService service);
 
@@ -74,6 +75,7 @@ public abstract class VPNConnector {
 			@Override
 			public void onReceive(Context context, Intent intent) {
 				if (service != null) {
+					updatePolling();
 					onUpdate(service);
 				}
 			}
@@ -90,7 +92,7 @@ public abstract class VPNConnector {
     	mStatsRunnable = new Runnable() {
 			@Override
 			public void run() {
-				if (service != null) {
+				if (polling) {
 					oldStats = newStats;
 					newStats = service.getStats();
 
@@ -105,11 +107,31 @@ public abstract class VPNConnector {
 					if (++mStatsCount >= 2) {
 						statsValid = true;
 					}
+					mStatsHandler.postDelayed(this, 1000);
 				}
-				mStatsHandler.postDelayed(mStatsRunnable, 1000);
 			}
     	};
-    	mStatsRunnable.run();
+	}
+
+	public void setStatsVisible(boolean visible) {
+		statsVisible = visible;
+		updatePolling();
+	}
+
+	private void updatePolling() {
+		boolean needed = statsVisible && service != null &&
+				service.getConnectionState() == OpenConnectManagementThread.STATE_CONNECTED;
+		if (polling == needed) return;
+		polling = needed;
+		mStatsCount = 0;
+		statsValid = false;
+		if (needed) {
+			// Request a fresh baseline before computing the first one-second delta.
+			service.requestStats();
+			mStatsHandler.postDelayed(mStatsRunnable, 1000);
+		} else {
+			mStatsHandler.removeCallbacks(mStatsRunnable);
+		}
 	}
 
 	// an Activity should call stopActiveDialog() from onPause()
@@ -122,15 +144,12 @@ public abstract class VPNConnector {
 
 	// a Fragment should call unbind() or stop()+unbind() from onDestroyView
 	public void stop() {
+		setStatsVisible(false);
 		if (mReceiver != null) {
 			mContext.unregisterReceiver(mReceiver);
 			mReceiver = null;
 		}
 
-		if (mStatsHandler != null) {
-			mStatsHandler.removeCallbacks(mStatsRunnable);
-			mStatsHandler = null;
-		}
 	}
 
 	public void unbind() {
@@ -161,12 +180,14 @@ public abstract class VPNConnector {
 			LocalBinder binder = (LocalBinder) serviceBinder;
 			service = binder.getService();
 			service.updateActivityRefcount(mIsActivity ? 1 : 0);
+			updatePolling();
 			onUpdate(service);
 		}
 
 		@Override
 		public void onServiceDisconnected(ComponentName arg0) {
 			service = null;
+			updatePolling();
 			Log.w(TAG, mOwnerName + " was forcibly unbound from OpenVpnService");
 		}
 	};

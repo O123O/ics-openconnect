@@ -36,6 +36,11 @@ public final class AppRouting {
         selected = new java.util.HashSet<>(packages(prefs));
     }
 
+    boolean includes(String pkg) {
+        return ALL.equals(mode) || (ONLY.equals(mode) && selected.contains(pkg))
+                || (EXCEPT.equals(mode) && !selected.contains(pkg));
+    }
+
     boolean apply(PackageManager pm, VpnService.Builder builder) {
         if (ALL.equals(mode)) return true;
         if (!ONLY.equals(mode) && !EXCEPT.equals(mode)) return false;

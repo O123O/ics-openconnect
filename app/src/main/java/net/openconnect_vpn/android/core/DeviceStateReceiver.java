@@ -48,6 +48,7 @@ public class DeviceStateReceiver extends BroadcastReceiver {
 
     private boolean mScreenOff;
     private boolean mNetworkOff;
+    private Runnable networkChange;
     private int mNetworkType = -1;
     private boolean mKeepaliveActive;
     private boolean mPaused;
@@ -106,26 +107,39 @@ public class DeviceStateReceiver extends BroadcastReceiver {
         NetworkInfo networkInfo = conn.getActiveNetworkInfo();
 
         if (networkInfo == null || networkInfo.getState() != State.CONNECTED) {
-            if (!automatic) {
-                mManagement.stopVPN();
-                return;
-            }
-            if (!mNetworkOff) mManagement.networkLost();
-            mNetworkOff = true;
+            setNetworkAvailable(false);
         } else {
-        	int networkType = networkInfo.getType();
-        	if (mNetworkType != -1 && mNetworkType != networkType) {
-                if (automatic && !mPaused && mNetchangeReconnect) {
-        			Log.i(TAG, "reconnecting due to network type change");
-        			mManagement.reconnect();
-        		}
-        	}
-        	mNetworkType = networkType;
-        	mNetworkOff = false;
+            int networkType = networkInfo.getType();
+            if (mNetworkType != -1 && mNetworkType != networkType &&
+                    automatic && !mPaused && mNetchangeReconnect) {
+                Log.i(TAG, "reconnecting due to network type change");
+                mManagement.reconnect();
+            }
+            mNetworkType = networkType;
+            setNetworkAvailable(true);
         }
     }
 
+    void onNetworkChange(Runnable listener) {
+        networkChange = listener;
+    }
+
+    void setNetworkAvailable(boolean available) {
+        if (available == networkAvailable()) return;
+        mNetworkOff = !available;
+        if (!available) {
+            if (automatic) mManagement.networkLost();
+            else mManagement.stopVPN();
+        }
+        if (networkChange != null) networkChange.run();
+    }
+
+    boolean networkAvailable() {
+        return !mNetworkOff;
+    }
+
     public void setKeepalive(boolean active) {
+        if (mKeepaliveActive == active) return;
     	mKeepaliveActive = active;
     	updatePauseState();
     }

@@ -29,9 +29,11 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.os.Looper;
+import android.os.SystemClock;
 import android.os.PowerManager;
 import android.util.Log;
 
@@ -47,7 +49,8 @@ public class KeepAlive extends BroadcastReceiver {
 
 	public static final String ACTION_KEEPALIVE_ALARM = "net.openconnect_vpn.android.KEEPALIVE_ALARM";
 
-	private boolean mConnectionActive;
+	private volatile boolean mConnectionActive;
+	private volatile DatagramSocket inFlight;
 
 	private PendingIntent mPendingIntent;
 
@@ -60,12 +63,71 @@ public class KeepAlive extends BroadcastReceiver {
 	private int mBaseDelayMs;
 	private DeviceStateReceiver mDeviceStateReceiver;
 
-	private String mDNSHost = "www.google.com";
+	static final String DNS_HOST = "www.google.com";
 
 	public KeepAlive(int seconds, String DNSServer, DeviceStateReceiver deviceStateReceiver) {
 		mBaseDelayMs = seconds * 1000;
 		mDNSServer = DNSServer;
 		mDeviceStateReceiver = deviceStateReceiver;
+	}
+
+	/** One per VPN session. Configuration and network transitions run on the main thread. */
+	static final class Controller implements AutoCloseable {
+		private final Context context;
+		private final DeviceStateReceiver device;
+		private String resolver;
+		private int seconds;
+		private KeepAlive worker;
+
+		Controller(Context context, DeviceStateReceiver device) {
+			this.context = context;
+			this.device = device;
+			device.onNetworkChange(this::sync);
+		}
+
+		void configure(String resolver, int idleTimeout) {
+			this.resolver = resolver;
+			seconds = intervalSeconds(idleTimeout);
+			sync();
+		}
+
+		KeepAlive current() { return worker; }
+
+		@android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+		private void sync() {
+			boolean enabled = resolver != null && device.networkAvailable();
+			if (worker != null) {
+				if (enabled && worker.matches(seconds, resolver)) return;
+				worker.stop(context);
+				context.unregisterReceiver(worker);
+				worker = null;
+			}
+			if (!enabled) return;
+			IntentFilter filter = new IntentFilter(ACTION_KEEPALIVE_ALARM);
+			KeepAlive next = new KeepAlive(seconds, resolver, device);
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+				context.registerReceiver(next, filter, Context.RECEIVER_NOT_EXPORTED);
+			else
+				context.registerReceiver(next, filter);
+			worker = next;
+			worker.start(context);
+		}
+
+		@Override public void close() {
+			device.onNetworkChange(null);
+			resolver = null;
+			sync();
+		}
+	}
+
+	static int intervalSeconds(int idleTimeout) {
+		// Allow time for retries before the gateway expires an idle session.
+		if (idleTimeout < 60 || idleTimeout > 7200) idleTimeout = 1800;
+		return idleTimeout * 4 / 10;
+	}
+
+	boolean matches(int seconds, String server) {
+		return mBaseDelayMs == seconds * 1000 && mDNSServer.equals(server);
 	}
 
 	// Bypass the resolver so we know we're never getting a cached result, contacting
@@ -103,11 +165,12 @@ public class KeepAlive extends BroadcastReceiver {
 	}
 
 	private DatagramSocket openSocket() {
-		DatagramSocket sock;
+		DatagramSocket sock = null;
 		try {
 			sock = new DatagramSocket();
 			sock.connect(InetAddress.getByName(mDNSServer), 53);
 		} catch (Exception e) {
+			if (sock != null) sock.close();
 			Log.e(TAG, "KeepAlive: unexpected socket exception", e);
 			return null;
 		}
@@ -126,13 +189,13 @@ public class KeepAlive extends BroadcastReceiver {
 		return data;
 	}
 
-	private boolean sendDNSQuery(DatagramSocket sock) {
+	boolean sendDNSQuery(DatagramSocket sock) {
 		byte transID[] = new byte[2];
 		Random r = new Random();
 		transID[0] = (byte)r.nextInt(256);
 		transID[1] = (byte)r.nextInt(256);
 
-		byte q[] = buildDNSQuery(transID, mDNSHost);
+		byte q[] = buildDNSQuery(transID, DNS_HOST);
 		try {
 			sock.send(new DatagramPacket(q, q.length));
 		} catch (IOException e) {
@@ -171,29 +234,25 @@ public class KeepAlive extends BroadcastReceiver {
 			return;
 		}
 
-		mWakeLock.acquire(mBaseDelayMs); // wakelock should not be acquired for longer than base delay
-		mDeviceStateReceiver.setKeepalive(true);
-		mWorkerHandler.post(new Runnable() {
-			@Override
-			public void run() {
-				// DNS query runs on worker thread
-				DatagramSocket sock = openSocket();
-				final boolean result;
-				if (sock != null) {
-					result = sendDNSQuery(sock);
-					sock.close();
-				} else {
-					result = false;
-				}
+		if (!mDeviceStateReceiver.networkAvailable()) return;
 
-				mMainHandler.post(new Runnable() {
-					@Override
-					public void run() {
-						// this runs back on the main thread
-						scheduleNext(context, result ? mBaseDelayMs : (mBaseDelayMs / 2));
-						mDeviceStateReceiver.setKeepalive(false);
-						mWakeLock.release();
-					}
+		// One 10-second DNS timeout plus a small scheduling margin.
+		mWakeLock.acquire(15000);
+		mDeviceStateReceiver.setKeepalive(true);
+		mWorkerHandler.post(() -> {
+			boolean success = false;
+			try (DatagramSocket socket = openSocket()) {
+				inFlight = socket;
+				if (mConnectionActive && socket != null) success = sendDNSQuery(socket);
+			} finally {
+				inFlight = null;
+				int delay = success ? mBaseDelayMs : mBaseDelayMs / 2;
+				mMainHandler.post(() -> {
+					// A stopped worker must not reschedule a new session's alarm.
+					if (!mConnectionActive) return;
+					mDeviceStateReceiver.setKeepalive(false);
+					if (mWakeLock.isHeld()) mWakeLock.release();
+					scheduleNext(context, delay);
 				});
 			}
 		});
@@ -208,13 +267,13 @@ public class KeepAlive extends BroadcastReceiver {
 		}
 	}
 
-	private void scheduleNext(Context context, int delayMs) {
-		Intent intent = new Intent("net.openconnect_vpn.android.KEEPALIVE_ALARM");
+	void scheduleNext(Context context, int delayMs) {
+		Intent intent = new Intent(ACTION_KEEPALIVE_ALARM).setPackage(context.getPackageName());
 		mPendingIntent = PendingIntent.getBroadcast(context, 0, intent,
 				PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
 		AlarmManager am = (AlarmManager)context.getSystemService(Context.ALARM_SERVICE);
-		am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + delayMs, mPendingIntent);
+		am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, mPendingIntent);
 	}
 
 	public void start(Context context) {
@@ -230,24 +289,22 @@ public class KeepAlive extends BroadcastReceiver {
 		PowerManager pm = (PowerManager)context.getSystemService(Context.POWER_SERVICE);
 		mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenConnect: KeepAlive");
 
+		mWakeLock.setReferenceCounted(false);
 		mConnectionActive = true;
 		scheduleNext(context, mBaseDelayMs);
 	}
 
 	public void stop(Context context) {
 		mConnectionActive = false;
+		mDeviceStateReceiver.setKeepalive(false);
 		if (mPendingIntent != null) {
 			AlarmManager am = (AlarmManager)context.getSystemService(Context.ALARM_SERVICE);
 			am.cancel(mPendingIntent);
 			mPendingIntent = null;
 		}
-		if (mWorkerHandler != null) {
-			mWorkerHandler.post(new Runnable() {
-				@Override
-				public void run() {
-					Looper.myLooper().quit();
-				}
-			});
-		}
+		DatagramSocket socket = inFlight;
+		if (socket != null) socket.close();
+		if (mWorkerHandler != null) mWorkerHandler.getLooper().quit();
+		if (mWakeLock != null && mWakeLock.isHeld()) mWakeLock.release();
 	}
-};
+}

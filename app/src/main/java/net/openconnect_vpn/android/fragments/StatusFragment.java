@@ -102,6 +102,18 @@ public class StatusFragment extends Fragment {
 	}
 
     @Override
+    public void onResume() {
+        super.onResume();
+        mConn.setStatsVisible(true);
+    }
+
+    @Override
+    public void onPause() {
+        mConn.setStatsVisible(false);
+        super.onPause();
+    }
+
+    @Override
     public void onDestroyView() {
     	mConn.unbind();
     	super.onDestroyView();

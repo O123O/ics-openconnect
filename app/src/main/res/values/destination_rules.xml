@@ -2,6 +2,8 @@
     <string name="destination_title">Destination rules</string>
     <string name="destination_enable">Route selected destinations</string>
     <string name="destination_hint">Overrides split tunnel settings. VPN DNS, 10.0.0.0/8, advertised private subnets and your rules use the VPN. Other IPv4 traffic goes directly. IPv6 stays blocked on IPv4-only VPNs. Reconnect to apply.</string>
+    <string name="destination_split_dns">Split DNS</string>
+    <string name="destination_split_dns_hint">Use VPN DNS for matching domains and phone DNS for other UDP lookups. Off uses VPN DNS for all. Reconnect to apply.</string>
     <string name="destination_domains">VPN domains</string>
     <string name="destination_domains_hint">Separate names with commas. Use example.org, *.example.org for both the domain and its subdomains. Only visible UDP replies from VPN DNS update routes. Encrypted DNS can bypass matching. Shared IPs affect other sites too.</string>
     <string name="destination_networks">Additional VPN IPs and subnets</string>
@@ -10,4 +12,6 @@
     <string name="destination_error">Check destination rules. This mode requires Android 13 or later, VPN IPv4 and VPN DNS. IPv6 rules need VPN IPv6.</string>
     <string name="destination_limit">VPN route limit reached. New matching DNS replies are blocked until routes expire.</string>
     <string name="destination_failed">The VPN stopped because Android could not update its routes.</string>
+    <string name="destination_gateway_exclusions">Respect gateway domain exclusions</string>
+    <string name="destination_gateway_exclusions_hint">Skip dynamic VPN routes for gateway exclusions covering all ports. DNS and fixed routes stay unchanged. Reconnect to apply.</string>
 </resources>

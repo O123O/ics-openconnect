@@ -23,27 +23,79 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /** VPN-thread state. Never persist DNS questions or learned addresses. Android 13+. */
 public final class DestinationRules {
+    public static final String SPLIT_DNS = "destination_split_dns";
+    public static final String EXCLUSIONS = "destination_gateway_exclusions";
+    static final String POLICY = "gp-exclude-domains";
+    private final Set<Name> excluded = new HashSet<>(), excludedSuffixes = new HashSet<>();
+    private boolean respectGateway;
+    int skippedExclusions;
     public static final String ACTIVE = "destination_enabled";
     public static final String DOMAINS = "destination_domains", NETWORKS = "destination_networks";
     private final Set<Name> exact = new HashSet<>(), suffixes = new HashSet<>();
     private final Set<IpPrefix> networks = new HashSet<>();
-    private final Set<InetAddress> resolvers = new HashSet<>();
-    private final Map<String,Long> pending = new LinkedHashMap<>();
+    private final Set<InetAddress> resolvers = new LinkedHashSet<>();
+    private static final class Query {
+        final long until;
+        final Alias alias;
+        Query(long now, Alias alias) {
+            this.until = now + 30000;
+            this.alias = alias;
+        }
+    }
+    private final Map<String,Query> pending = new LinkedHashMap<>();
     private final Map<InetAddress,Long> learned = new HashMap<>();
-    private final Map<Name,Long> targets = new LinkedHashMap<>();
+    private static final class Alias {
+        final long expiry;
+        final long routeExpiry;
+        Alias(long expiry, long routeExpiry) {
+            this.expiry = expiry;
+            this.routeExpiry = routeExpiry;
+        }
+    }
+    private final Map<Name,Alias> targets = new LinkedHashMap<>();
     private final boolean ipv6;
     private final String domains, ranges;
 
-    static final int STOP = 0, DELIVER = 1, DROP = 2;
+    static final int STOP = 0, DELIVER = 1, DROP = 2, REBUILD = 3;
     static final class CapacityExceeded extends RuntimeException {}
 
     static native void watchDns(LibOpenConnect client);
+    static native void scheduleExpiry(LibOpenConnect client, long elapsedMs);
+
+    boolean needsDns(boolean split) {
+        return split || !exact.isEmpty() || !suffixes.isEmpty();
+    }
+
+    String keepaliveResolver(boolean split) {
+        return split && !matchesKeepalive() ? null : resolvers.iterator().next().getHostAddress();
+    }
+
+    boolean matchesKeepalive() {
+        try {
+            return matches(Name.fromString(KeepAlive.DNS_HOST, Name.root), exact, suffixes);
+        } catch (IOException invalid) {
+            return false;
+        }
+    }
+
+    // Coalesce route removals in the same 15-second window. Only installed
+    // addresses need a timer. Alias and pending query TTLs are checked on use.
+    long nextExpiry() {
+        long first = Long.MAX_VALUE;
+        for (long expiry : learned.values()) first = Math.min(first, expiry);
+        return first == Long.MAX_VALUE ? 0 : ((first + 14999) / 15000) * 15000;
+    }
+
+    void armExpiry(LibOpenConnect client) {
+        scheduleExpiry(client, nextExpiry());
+    }
 
     private static IpPrefix prefix(String value) {
         String[] parts = value.split("/", -1);
@@ -57,16 +109,20 @@ public final class DestinationRules {
         return result;
     }
 
+    private static void addDomain(String entry, Set<Name> exact, Set<Name> suffixes) {
+        boolean wildcard = entry.startsWith("*.");
+        String host = IDN.toASCII(wildcard ? entry.substring(2) : entry, IDN.USE_STD3_ASCII_RULES);
+        if (host.equals(".") || host.isEmpty() || InetAddresses.isNumericAddress(host))
+            throw new IllegalArgumentException();
+        try {
+            (wildcard ? suffixes : exact).add(Name.fromString(host, Name.root));
+        } catch (IOException e) { throw new IllegalArgumentException(e); }
+    }
+
     private void parse(String domains, String ranges) {
         for (String entry : domains.split("[,\\s]+")) {
             if (entry.isEmpty()) continue;
-            boolean wildcard = entry.startsWith("*.");
-            String host = IDN.toASCII(wildcard ? entry.substring(2) : entry, IDN.USE_STD3_ASCII_RULES);
-            if (host.equals(".") || host.isEmpty() || InetAddresses.isNumericAddress(host))
-                throw new IllegalArgumentException();
-            try {
-                (wildcard ? suffixes : exact).add(Name.fromString(host, Name.root));
-            } catch (IOException e) { throw new IllegalArgumentException(e); }
+            addDomain(entry, exact, suffixes);
         }
         for (String entry : ranges.split("[,\\s]+")) {
             if (!entry.isEmpty()) networks.add(prefix(entry));
@@ -88,8 +144,25 @@ public final class DestinationRules {
     }
 
     DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip) {
+        this(domains, ranges, ip, false);
+    }
+
+    DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip, boolean respectGateway) {
         this(domains, ranges, ip.addr6 != null || ip.netmask6 != null);
         if (ip.addr == null || ip.DNS.isEmpty()) throw new IllegalArgumentException();
+        this.respectGateway = respectGateway;
+        String policy = ip.CSTPOptions.get(POLICY);
+        if (respectGateway && policy != null) {
+            for (String entry : policy.split("\n")) {
+                // Android routes all ports for an IP. Never widen a port-specific exclusion.
+                if (entry.endsWith(":*")) entry = entry.substring(0, entry.length() - 2);
+                try {
+                    addDomain(entry, excluded, excludedSuffixes);
+                } catch (IllegalArgumentException invalid) {
+                    skippedExclusions++;
+                }
+            }
+        }
         networks.add(prefix("10.0.0.0/8"));
         List<IpPrefix> local = Arrays.asList(prefix("172.16.0.0/12"), prefix("192.168.0.0/16"),
                 prefix("fc00::/7"));
@@ -113,8 +186,20 @@ public final class DestinationRules {
             if (!ipv6 && subnet.getRawAddress().length == 16) throw new IllegalArgumentException();
     }
 
+    boolean policyChanged(LibOpenConnect.IPInfo old, LibOpenConnect.IPInfo ip) {
+        return respectGateway && !java.util.Objects.equals(old.CSTPOptions.get(POLICY), ip.CSTPOptions.get(POLICY));
+    }
+
     DestinationRules refreshed(LibOpenConnect.IPInfo ip, long now) {
-        DestinationRules updated = new DestinationRules(domains, ranges, ip);
+        DestinationRules updated = new DestinationRules(domains, ranges, ip, respectGateway);
+        // Keep cached addresses routed to expiry. A policy change stops old
+        // aliases from extending those routes, but their DNS stays private.
+        boolean changed = !excluded.equals(updated.excluded) || !excludedSuffixes.equals(updated.excludedSuffixes);
+        for (Map.Entry<Name,Alias> entry : targets.entrySet()) {
+            Alias alias = entry.getValue();
+            if (alias.expiry > now)
+                updated.targets.put(entry.getKey(), changed ? new Alias(alias.expiry, 0) : alias);
+        }
         for (Map.Entry<InetAddress,Long> entry : learned.entrySet()) {
             InetAddress addr = entry.getKey();
             if (entry.getValue() > now && (updated.ipv6 || addr.getAddress().length == 4)
@@ -138,7 +223,25 @@ public final class DestinationRules {
         return resolvers.contains(address) || learned.containsKey(address);
     }
 
-    private boolean matches(Name name) {
+    boolean allowsSearchSuffix(String suffix) {
+        try {
+            Name name = Name.fromString(IDN.toASCII(suffix, IDN.USE_STD3_ASCII_RULES), Name.root);
+            for (Name base : suffixes)
+                if (name.subdomain(base)) return true;
+        } catch (IOException | IllegalArgumentException ignored) {}
+        return false;
+    }
+
+    boolean usesVpnDns(Name name, long now) {
+        return matches(name, exact, suffixes) || liveAlias(name, now) != null;
+    }
+
+    private Alias liveAlias(Name name, long now) {
+        Alias alias = targets.get(name);
+        return alias != null && alias.expiry > now ? alias : null;
+    }
+
+    private static boolean matches(Name name, Set<Name> exact, Set<Name> suffixes) {
         if (exact.contains(name)) return true;
         for (Name base : suffixes)
             if (!name.equals(base) && name.subdomain(base)) return true;
@@ -147,12 +250,17 @@ public final class DestinationRules {
 
     // Native code bounds-checks IP and UDP headers and skips fragmented packets.
     boolean observe(byte[] packet, int udp, boolean incoming, long now) {
+        return inspect(packet, udp, incoming, now, null) == REBUILD;
+    }
+
+    int inspect(byte[] packet, int udp, boolean incoming, long now, SplitDns phone) {
         if (packet == null) {
-            targets.values().removeIf(until -> until <= now);
-            pending.values().removeIf(until -> until <= now);
-            return learned.values().removeIf(until -> until <= now);
+            targets.values().removeIf(alias -> alias.expiry <= now);
+            pending.values().removeIf(query -> query.until <= now);
+            return learned.values().removeIf(until -> until <= now) ? REBUILD : DELIVER;
         }
-        if (exact.isEmpty() && suffixes.isEmpty()) return false;
+        boolean splitQuery = !incoming && phone != null;
+        if (!needsDns(splitQuery)) return DELIVER;
         try {
             boolean v4 = (packet[0] & 0xf0) == 0x40;
             int size = v4 ? 4 : 16;
@@ -160,52 +268,91 @@ public final class DestinationRules {
             int server = incoming ? source : source + size;
             int client = incoming ? source + size : source;
             InetAddress dns = InetAddress.getByAddress(Arrays.copyOfRange(packet, server, server + size));
-            if (!resolvers.contains(dns)) return false;
+            if (!resolvers.contains(dns)) return DELIVER;
             InetAddress local = InetAddress.getByAddress(Arrays.copyOfRange(packet, client, client + size));
             int port = udp + (incoming ? 2 : 0);
-            Message msg = new Message(Arrays.copyOfRange(packet, udp + 8, packet.length));
-            if (msg.getHeader().getFlag(Flags.QR) != incoming || msg.getHeader().getFlag(Flags.TC)
-                    || msg.getRcode() != 0 || msg.getHeader().getCount(Section.QUESTION) != 1
-                    || msg.getHeader().getOpcode() != 0) return false;
+            byte[] wire = Arrays.copyOfRange(packet, udp + 8, packet.length);
+            Message msg = new Message(wire);
+            if (msg.getHeader().getFlag(Flags.QR) != incoming
+                    || msg.getHeader().getCount(Section.QUESTION) != 1
+                    || msg.getHeader().getOpcode() != 0) return splitQuery ? DROP : DELIVER;
             Record q = msg.getQuestion();
-            Long aliasExpiry = targets.get(q.getName());
-            boolean direct = matches(q.getName());
-            if (q.getDClass() != DClass.IN || (!direct && (aliasExpiry == null || aliasExpiry <= now)) ||
-                    (q.getType() != Type.A && q.getType() != Type.AAAA)) return false;
+            boolean failed = msg.getHeader().getFlag(Flags.TC) || msg.getRcode() != 0;
+            if (!incoming && failed) return splitQuery ? DROP : DELIVER;
+            Alias alias = incoming ? null : liveAlias(q.getName(), now);
+            boolean direct = matches(q.getName(), exact, suffixes);
+            if (q.getDClass() != DClass.IN) return splitQuery ? DROP : DELIVER;
+            if (splitQuery && !direct && alias == null) {
+                phone.resolve(packet, udp, msg, wire);
+                return DROP;
+            }
+            if (q.getType() != Type.A && q.getType() != Type.AAAA) return DELIVER;
             String key = dns.getHostAddress() + "/" + local.getHostAddress() + "/" + packet[port] + "/"
                     + packet[port + 1] + "/" + msg.getHeader().getID() + "/" + q.getType()
                     + "/" + q.getName().canonicalize();
             if (!incoming) {
-                if (pending.size() >= 512) pending.remove(pending.keySet().iterator().next());
-                pending.put(key, now + 30000);
-                return false;
+                if (pending.size() >= 512 && !pending.containsKey(key)) {
+                    pending.values().removeIf(query -> query.until <= now);
+                    if (pending.size() >= 512) return DROP;
+                }
+                // Remember how every VPN A/AAAA request was classified, including
+                // ordinary lookups when split DNS is off. An expired alias must
+                // never turn a pending VPN lookup into an ordinary one.
+                pending.put(key, new Query(now, alias));
+                return DELIVER;
             }
-            Long until = pending.remove(key);
-            if (until == null || until <= now) return false;
-            return learn(msg.getSection(Section.ANSWER), q, now, direct ? now + 86400000L : aliasExpiry);
+            Query request = pending.remove(key);
+            if (failed) return DELIVER;
+            if (request == null || request.until <= now) return DROP;
+            alias = request.alias;
+            if (!direct) {
+                if (alias == null) return DELIVER;
+                if (alias.expiry <= now || (alias.routeExpiry != 0 && alias.routeExpiry <= now))
+                    return DROP;
+            }
+            return learn(msg.getSection(Section.ANSWER), q, now, direct ? now + 86400000L : alias.expiry,
+                    direct ? now + 86400000L : alias.routeExpiry)
+                    ? REBUILD : DELIVER;
         } catch (IOException | IllegalArgumentException ignored) {
-            return false;
+            return splitQuery ? DROP : DELIVER;
         }
     }
 
-    private boolean learn(List<Record> answers, Record question, long now, long deadline) {
+    private boolean learn(List<Record> answers, Record question, long now, long deadline, long routeDeadline) {
+        // DNS selection remains independent of gateway traffic exclusions.
         Name owner = question.getName();
+        if (matches(owner, excluded, excludedSuffixes)) routeDeadline = 0;
 
         Map<Name,CNAMERecord> aliases = new HashMap<>();
         for (Record r : answers)
             if (r instanceof CNAMERecord && r.getDClass() == DClass.IN)
                 aliases.put(r.getName(), (CNAMERecord)r);
-        for (int depth = 0; aliases.containsKey(owner); depth++) {
-            if (depth == 16) return false;
+        // A follow-up may query any hop. DNS affinity can outlive permission
+        // to add routes when excluded and included names use the same alias.
+        Map<Name,Alias> hops = new HashMap<>();
+        while (aliases.containsKey(owner)) {
+            if (hops.size() >= 16) return false;
             CNAMERecord alias = aliases.get(owner);
-            owner = alias.getTarget();
+            Name next = alias.getTarget();
+            if (next.equals(question.getName()) || hops.containsKey(next)) return false;
+            if (matches(next, excluded, excludedSuffixes)) routeDeadline = 0;
             deadline = Math.min(deadline, now + 1000L * Math.max(1, alias.getTTL()));
+            routeDeadline = Math.min(routeDeadline, deadline);
+            Alias previous = targets.get(next);
+            hops.put(next, previous == null ? new Alias(deadline, routeDeadline)
+                    : new Alias(Math.max(deadline, previous.expiry), Math.max(routeDeadline, previous.routeExpiry)));
+            owner = next;
         }
-        // A CNAME-only response may be followed by a separate query for its target.
-        if (!owner.equals(question.getName())) {
-            if (targets.size() >= 512) targets.remove(targets.keySet().iterator().next());
-            targets.put(owner, deadline);
+        if (!hops.isEmpty()) {
+            if (targets.size() + hops.size() > 512) {
+                targets.values().removeIf(alias -> alias.expiry <= now);
+                int count = targets.size();
+                for (Name name : hops.keySet()) if (!targets.containsKey(name)) count++;
+                if (count > 512) throw new CapacityExceeded();
+            }
+            targets.putAll(hops);
         }
+        if (routeDeadline <= now) return false;
         Map<InetAddress,Long> additions = new HashMap<>();
         for (Record r : answers) {
             if (r.getDClass() != DClass.IN || !r.getName().equals(owner) ||
@@ -218,7 +365,7 @@ public final class DestinationRules {
                     || addr.isLinkLocalAddress()) continue;
             Long old = learned.get(addr);
             if (old == null && covers(addr)) continue;
-            long expires = Math.min(deadline, now + 1000L * Math.max(1, r.getTTL()));
+            long expires = Math.min(routeDeadline, now + 1000L * Math.max(1, r.getTTL()));
             if (old == null) additions.put(addr, expires);
             else learned.put(addr, Math.max(old, expires));
         }

@@ -37,6 +37,7 @@ public class DestinationRulesTest {
 
     static byte[] dns(String host, boolean response, int type) throws Exception {
         Message msg = new Message(1234);
+        msg.getHeader().setFlag(Flags.RD);
         Name query = Name.fromString(host + ".");
         msg.addRecord(Record.newRecord(query, type, DClass.IN), Section.QUESTION);
         if (response) {
@@ -51,7 +52,7 @@ public class DestinationRulesTest {
         return msg.toWire();
     }
 
-    private static byte[] packet(String host, boolean response, int type) throws Exception {
+    static byte[] packet(String host, boolean response, int type) throws Exception {
         byte[] body = dns(host, response, type);
         return envelope(body, response);
     }
@@ -153,5 +154,107 @@ public class DestinationRulesTest {
                 }
             }
         }
+    }
+
+    @Test public void gatewayExclusions() throws Exception {
+        LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
+        ip.DNS.add(DNS);
+        ip.addr = CLIENT;
+        ip.splitIncludes.add("172.22.0.0/16");
+        ip.CSTPOptions.put(DestinationRules.POLICY,
+                "*.skip.example.org\nexact.example.org:*\nport.example.org:443\n*\n");
+        String host = "a.b.skip.example.org";
+        DestinationRules rules = new DestinationRules("*.example.org", "198.51.100.2", ip, true);
+        assertEquals(2, rules.skippedExclusions);
+        for (String addr : new String[]{DNS, "10.1.2.3", "172.22.2.1", "198.51.100.2"})
+            assertTrue(rules.covers(InetAddress.getByName(addr)));
+        for (String name : new String[]{host, "Exact.example.org", "port.example.org", host}) {
+            rules.observe(packet(name, false, Type.A), 20, false, 1);
+            assertEquals(name.startsWith("port"), rules.observe(packet(name, true, Type.A), 20, true, 2));
+        }
+        assertTrue(rules.covers(InetAddress.getByName(HOST)));
+        DestinationRules off = new DestinationRules("*.example.org", "", ip);
+        off.observe(packet(host, false, Type.A), 20, false, 1);
+        assertTrue(off.observe(packet(host, true, Type.A), 20, true, 2));
+        LibOpenConnect.IPInfo changed = new LibOpenConnect.IPInfo();
+        changed.addr = CLIENT;
+        changed.DNS.add(DNS);
+        changed.CSTPOptions.put(DestinationRules.POLICY, "other.invalid");
+        assertTrue(rules.policyChanged(ip, changed));
+        assertFalse(off.policyChanged(ip, changed));
+        rules = rules.refreshed(changed, 3);
+        assertTrue(rules.covers(InetAddress.getByName(HOST)));
+        rules.observe(packet(host, false, Type.A), 20, false, 4);
+        assertFalse(rules.observe(packet(host, true, Type.A), 20, true, 5));
+    }
+
+    @Test public void redactOldLogs() {
+        for (String msg : new String[]{"Unknown GlobalProtect config tag <user>", "ESP encryption type",
+                "ESP authentication type", "Challenge form abc", "GlobalProtect login returned user"})
+            assertTrue(VPNLog.sensitive(msg));
+        assertFalse(VPNLog.sensitive("ESP detected dead peer"));
+    }
+
+    @Test public void aliasPrivacyAndSearchSuffixes() throws Exception {
+        DestinationRules rules = rules();
+        assertTrue(rules.allowsSearchSuffix("example.org"));
+        assertTrue(rules.allowsSearchSuffix("team.example.org"));
+        assertFalse(rules.allowsSearchSuffix("exact.example.net"));
+        assertFalse(rules.allowsSearchSuffix("private.example.net"));
+        Name first = Name.fromString("internal.invalid.");
+        Name last = Name.fromString("other.invalid.");
+        for (int ttl : new int[]{300, 1}) {
+            String host = "a" + ttl + ".example.org";
+            Message reply = new Message(dns(host, false, Type.A));
+            reply.getHeader().setFlag(Flags.QR);
+            reply.addRecord(new CNAMERecord(reply.getQuestion().getName(), DClass.IN, ttl, first), Section.ANSWER);
+            reply.addRecord(new CNAMERecord(first, DClass.IN, ttl, last), Section.ANSWER);
+            rules.observe(packet(host, false, Type.A), 20, false, 1);
+            rules.observe(envelope(reply.toWire(), true), 20, true, 2);
+        }
+        LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
+        ip.addr = CLIENT;
+        ip.addr6 = "2001:db8::5";
+        ip.DNS.add(DNS);
+        rules = rules.refreshed(ip, 2000);
+        assertTrue(rules.usesVpnDns(first, 3000));
+        assertTrue(rules.usesVpnDns(last, 3000));
+        assertFalse(rules.usesVpnDns(first, 300002));
+    }
+
+    @Test public void rejectStaleOrUntrackedAnswers() throws Exception {
+        DestinationRules rules = rules();
+        byte[] answer = packet("a0.example.org", true, Type.A);
+        assertEquals(DestinationRules.DROP, rules.inspect(answer, 20, true, 1, null));
+        for (int i = 0; i <= 512; i++)
+            assertEquals(i == 512 ? DestinationRules.DROP : DestinationRules.DELIVER,
+                    rules.inspect(packet("a" + i + ".example.org", false, Type.A), 20, false, 2, null));
+        assertEquals(DestinationRules.REBUILD, rules.inspect(answer, 20, true, 3, null));
+        assertEquals(DestinationRules.DROP, rules.inspect(answer, 20, true, 4, null));
+        assertEquals(DestinationRules.DROP, rules.inspect(packet("a1.example.org", true, Type.A), 20, true, 30002, null));
+    }
+
+    @Test public void aliasExpiresDuringLookup() throws Exception {
+        for (int at : new int[]{999, 1001, 32000}) {
+            DestinationRules rules = rules();
+            Message cname = new Message(dns("team.example.org", false, Type.A));
+            cname.getHeader().setFlag(Flags.QR);
+            Name alias = Name.fromString("internal.invalid.");
+            cname.addRecord(new CNAMERecord(cname.getQuestion().getName(), DClass.IN, 1, alias), Section.ANSWER);
+            rules.observe(packet("team.example.org", false, Type.A), 20, false, 0);
+            rules.observe(envelope(cname.toWire(), true), 20, true, 0);
+            assertEquals(DestinationRules.DELIVER, rules.inspect(
+                    packet("internal.invalid", false, Type.A), 20, false, 998, null));
+            rules.observe(null, 0, false, at);
+            byte[] answer = packet("internal.invalid", true, Type.A);
+            assertEquals(at < 1000 ? DestinationRules.REBUILD : DestinationRules.DROP,
+                    rules.inspect(answer, 20, true, at, null));
+            assertEquals(at < 1000, rules.covers(InetAddress.getByName(HOST)));
+            assertEquals(DestinationRules.DROP, rules.inspect(answer, 20, true, at, null));
+        }
+        DestinationRules rules = rules();
+        assertEquals(DestinationRules.DELIVER, rules.inspect(packet("ordinary.test", false, Type.A), 20, false, 1, null));
+        assertEquals(DestinationRules.DELIVER, rules.inspect(packet("ordinary.test", true, Type.A), 20, true, 2, null));
+        assertFalse(rules.covers(InetAddress.getByName(HOST)));
     }
 }

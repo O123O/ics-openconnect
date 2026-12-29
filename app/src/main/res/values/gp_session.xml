@@ -22,4 +22,6 @@
         <item>12</item>
         <item>24</item>
     </string-array>
+    <string name="gp_battery">Battery-saving heartbeat</string>
+    <string name="gp_battery_hint">Check idle connections every 30 seconds instead of 10. Lost connections take longer to detect. A custom DPD timeout takes priority. Reconnect to apply.</string>
 </resources>

@@ -148,6 +148,7 @@ public class LogFragment extends ListFragment {
 				updateUI(service);
 			}
 		};
+		mConn.setStatsVisible(true);
 	}
 
 	@Override

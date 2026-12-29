@@ -30,6 +30,12 @@
     <PreferenceCategory android:title="@string/destination_title">
         <CheckBoxPreference android:key="destination_enabled" android:title="@string/destination_enable"
             android:summary="@string/destination_hint" android:defaultValue="false" />
+        <SwitchPreference android:key="destination_split_dns" android:title="@string/destination_split_dns"
+            android:summary="@string/destination_split_dns_hint" android:dependency="destination_enabled"
+            android:defaultValue="false" />
+        <SwitchPreference android:key="destination_gateway_exclusions" android:title="@string/destination_gateway_exclusions"
+            android:summary="@string/destination_gateway_exclusions_hint" android:dependency="destination_enabled"
+            android:defaultValue="false" />
         <EditTextPreference android:key="destination_domains" android:title="@string/destination_domains"
             android:dialogMessage="@string/destination_domains_hint" android:dependency="destination_enabled"
             android:inputType="textUri|textMultiLine" android:defaultValue="" />
@@ -47,6 +53,8 @@
             android:defaultValue="true" android:dependency="gp_remember_auth" />
         <CheckBoxPreference android:key="gp_auto_reconnect" android:title="@string/gp_auto"
             android:summary="@string/gp_auto_hint" android:defaultValue="true" />
+        <SwitchPreference android:key="gp_battery" android:title="@string/gp_battery"
+            android:summary="@string/gp_battery_hint" android:defaultValue="false" />
         <Preference android:key="gp_clear" android:title="@string/gp_clear" />
     </PreferenceCategory>
     <PreferenceCategory

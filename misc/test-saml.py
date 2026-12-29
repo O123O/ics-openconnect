@@ -8,7 +8,8 @@ if not serial.startswith("emulator-"):
     raise SystemExit("Select a test emulator with ANDROID_SERIAL")
 adb = ["adb", "-s", serial]
 events = []
-routes = "--routes" in sys.argv
+split_dns = "--split-dns" in sys.argv
+routes = "--routes" in sys.argv or split_dns
 
 class Portal(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -27,10 +28,17 @@ class Portal(http.server.BaseHTTPRequestHandler):
             if pkt[16:20] == bytes([203, 0, 113, 25]) and pkt[28:] == bytes([42]):
                 events.append("routed")
                 break
-            if pkt[22:24] != bytes([0, 53]) or pkt[40:57] != b"\x03gpu\x07example\x03org\0":
+            if pkt[22:24] != bytes([0, 53]):
                 continue
-            events.append("dns")
-            answer = (pkt[28:30] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + pkt[40:61]
+            if pkt[40:53] == b"\x07example\x03com\0":
+                events.append("public-query")
+                question_end = 57
+            elif pkt[40:57] == b"\x03gpu\x07example\x03org\0":
+                events.append("dns")
+                question_end = 61
+            else:
+                continue
+            answer = (pkt[28:30] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + pkt[40:question_end]
                       + struct.pack("!HHHIH4B", 0xc00c, 1, 1, 120, 4, 203, 0, 113, 25))
             udp = pkt[22:24] + pkt[20:22] + struct.pack("!HH", len(answer)+8, 0) + answer
             ip = bytearray(pkt[:2] + struct.pack("!H", len(udp)+20) + pkt[4:10] + bytes(2) + pkt[16:20] + pkt[12:16])
@@ -109,6 +117,9 @@ class Portal(http.server.BaseHTTPRequestHandler):
             body = "<jnlp><application-desc>" + "".join(f"<argument>{x}</argument>" for x in args) + "</application-desc></jnlp>"
         elif path == "/ssl-vpn/getconfig.esp":
             body = ("<response><ip-address>192.0.2.5</ip-address><gw-address>127.0.0.1</gw-address>"
+                    "<unknown-field>private-marker</unknown-field>"
+                    "<exclude-split-tunneling-domain><member>*.skip.example.org</member>"
+                    "<member>port.example.org:443</member></exclude-split-tunneling-domain>"
                     "<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url></response>")
         elif path == "/ssl-vpn/hipreportcheck.esp":
             self.server.checksum = form["md5"][0]
@@ -144,12 +155,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     try:
         tunnel_test = "net.openconnect_vpn.android.core.TunnelTest"
         extra = ["-e", "routes", "true", "-e", "class", tunnel_test] if routes else ["-e", "notClass", tunnel_test]
+        if split_dns:
+            extra += ["-e", "splitDns", "true"]
         result = subprocess.check_output(adb + ["shell", "am", "instrument", "-w", *extra,
             "net.openconnect_vpn.android.gpsaml.test/androidx.test.runner.AndroidJUnitRunner"],
             text=True, timeout=70)
         print(result)
         if routes:
-            assert "OK (1 test)" in result and events == ["gateway-prelogin", "gateway", "dns", "routed"], events
+            outside = [] if split_dns else ["public-query"]
+            expected = ["gateway-prelogin", "gateway", *outside, "dns", *outside, "routed"]
+            assert "OK (1 test)" in result and events == expected, events
             sys.exit(0)
         expected = []
         for i, field in enumerate(["prelogin-cookie", "portal-userauthcookie", "token", "prelogin-cookie", "token"]):
