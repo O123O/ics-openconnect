@@ -1,0 +1,157 @@
+package net.openconnect_vpn.android.core;
+
+import org.infradead.libopenconnect.LibOpenConnect;
+import org.junit.Test;
+import org.xbill.DNS.*;
+import org.xbill.DNS.Record;
+import java.net.InetAddress;
+import java.nio.ByteBuffer;
+import static org.junit.Assert.*;
+
+public class DestinationRulesTest {
+    static final String DNS = "192.0.2.53", CLIENT = "192.0.2.5", HOST = "203.0.113.25";
+    static DestinationRules rules() {
+        LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
+        ip.DNS.add(DNS);
+        ip.addr = CLIENT;
+        ip.addr6 = "2001:db8::5";
+        ip.splitIncludes.add("0.0.0.0/0");
+        ip.splitIncludes.add("172.22.0.0/16");
+        ip.splitIncludes.add("192.168.20.0/255.255.255.0");
+        ip.splitIncludes.add("203.0.113.0/24");
+        return new DestinationRules("*.example.org, exact.example.net", "198.51.100.2, 2001:db8:1::/48", ip);
+    }
+
+    @Test public void networksAndValidation() throws Exception {
+        DestinationRules rules = rules();
+        for (String addr : new String[]{DNS, "10.10.0.1", "172.22.8.3", "192.168.20.5", "198.51.100.2", "2001:db8:1::1"})
+            assertTrue(addr, rules.covers(InetAddress.getByName(addr)));
+        for (String addr : new String[]{HOST, "172.23.1.1", "192.168.21.3", "198.51.100.3"})
+            assertFalse(addr, rules.covers(InetAddress.getByName(addr)));
+        assertFalse(DestinationRules.valid("https://example.org", ""));
+        assertFalse(DestinationRules.valid("foo.*.example.org", ""));
+        assertFalse(DestinationRules.valid("", "0.0.0.0/0"));
+        assertFalse(DestinationRules.valid("", "192.0.2.3/24"));
+        assertTrue(DestinationRules.valid("*.example.org, example.org", "10.0.0.0/8"));
+    }
+
+    static byte[] dns(String host, boolean response, int type) throws Exception {
+        Message msg = new Message(1234);
+        Name query = Name.fromString(host + ".");
+        msg.addRecord(Record.newRecord(query, type, DClass.IN), Section.QUESTION);
+        if (response) {
+            msg.getHeader().setFlag(Flags.QR);
+            Name alias = Name.fromString("other.invalid.");
+            msg.addRecord(new CNAMERecord(query, DClass.IN, 30, alias), Section.ANSWER);
+            msg.addRecord(type == Type.A ? new ARecord(alias, DClass.IN, 60, InetAddress.getByName(HOST)) :
+                    new AAAARecord(alias, DClass.IN, 60, InetAddress.getByName("2001:db8::10")), Section.ANSWER);
+            msg.addRecord(new ARecord(Name.fromString("unrelated.invalid."), DClass.IN, 99,
+                    InetAddress.getByName("203.0.113.33")), Section.ANSWER);
+        }
+        return msg.toWire();
+    }
+
+    private static byte[] packet(String host, boolean response, int type) throws Exception {
+        byte[] body = dns(host, response, type);
+        return envelope(body, response);
+    }
+
+    private static byte[] envelope(byte[] body, boolean response) throws Exception {
+        ByteBuffer buf = ByteBuffer.allocate(body.length + 28);
+        buf.put((byte)0x45).put((byte)0).putShort((short)buf.capacity());
+        buf.position(9);
+        buf.put((byte)17).position(12);
+        buf.put(InetAddress.getByName(response ? DNS : CLIENT).getAddress());
+        buf.put(InetAddress.getByName(response ? CLIENT : DNS).getAddress());
+        buf.putShort((short)(response ? 53 : 4321)).putShort((short)(response ? 4321 : 53));
+        buf.putShort((short)(body.length+8)).putShort((short)0);
+        buf.put(body);
+        return buf.array();
+    }
+
+    @Test public void wildcardAndExact() throws Exception {
+        for (String name : new String[]{"a.b.Example.org", "exact.example.net", "example.org",
+                "wrongexample.org", "a.exact.example.net", "example.org.invalid"}) {
+            DestinationRules rules = rules();
+            boolean match = name.equals("a.b.Example.org") || name.equals("exact.example.net");
+            byte[] response = packet(name, true, Type.A);
+            assertFalse(rules.observe(response, 20, true, 1));
+            assertFalse(rules.observe(packet(name, false, Type.A), 20, false, 2));
+            byte[] wrong = response.clone();
+            wrong[15]++;
+            assertFalse(rules.observe(wrong, 20, true, 3));
+            assertEquals(name, match, rules.observe(response, 20, true, 4));
+            assertEquals(match, rules.covers(InetAddress.getByName(HOST)));
+            assertFalse(rules.covers(InetAddress.getByName("203.0.113.33")));
+            assertFalse(rules.observe(null, 0, false, 30003));
+            assertEquals(match, rules.observe(null, 0, false, 30004));
+            assertFalse(rules.covers(InetAddress.getByName(HOST)));
+        }
+    }
+
+    @Test public void ipv6AndRefresh() throws Exception {
+        DestinationRules rules = rules();
+        String host = "vpn.example.org";
+        for (int i = 0; i < 2; i++) {
+            rules.observe(packet(host, false, Type.AAAA), 20, false, 10000*i);
+            assertEquals(i == 0, rules.observe(packet(host, true, Type.AAAA), 20, true, 10000*i+1));
+        }
+        assertFalse(rules.observe(null, 0, false, 35000));
+        assertTrue(rules.covers(InetAddress.getByName("2001:db8::10")));
+        assertTrue(rules.observe(null, 0, false, 40001));
+    }
+
+    @Test public void refreshedGateway() throws Exception {
+        DestinationRules rules = rules();
+        rules.observe(packet("ok.example.org", false, Type.A), 20, false, 1);
+        assertTrue(rules.observe(packet("ok.example.org", true, Type.A), 20, true, 2));
+        LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
+        ip.addr = CLIENT;
+        ip.addr6 = "2001:db8::5";
+        ip.DNS.add("192.0.2.99");
+        ip.splitIncludes.add("172.27.0.0/16");
+        DestinationRules updated = rules.refreshed(ip, 4);
+        assertFalse(updated.covers(InetAddress.getByName(DNS)));
+        assertFalse(updated.covers(InetAddress.getByName("172.22.8.3")));
+        assertTrue(updated.covers(InetAddress.getByName("172.27.8.3")));
+        assertTrue(updated.covers(InetAddress.getByName("192.0.2.99")));
+        assertTrue(updated.covers(InetAddress.getByName(HOST)));
+        assertFalse(rules.refreshed(ip, 30003).covers(InetAddress.getByName(HOST)));
+    }
+
+    @Test public void capacityRecoversAfterExpiry() throws Exception {
+        DestinationRules rules = rules();
+        Name name = Name.fromString("limits.example.org.");
+        byte[] query = packet("limits.example.org", false, Type.A);
+        for (int i = 0; i <= 513; i++) {
+            long now = i == 513 ? 40000 : i;
+            rules.observe(query, 20, false, now);
+            Message response = new Message(1234);
+            response.getHeader().setFlag(Flags.QR);
+            response.addRecord(Record.newRecord(name, Type.A, DClass.IN), Section.QUESTION);
+            InetAddress addr = InetAddress.getByAddress(new byte[]{(byte)198, 18, (byte)(i / 256), (byte)i});
+            response.addRecord(new ARecord(name, DClass.IN, 30, addr), Section.ANSWER);
+            try {
+                assertTrue(rules.observe(envelope(response.toWire(), true), 20, true, now));
+                assertNotEquals(512, i);
+                assertTrue(rules.covers(addr));
+            } catch (DestinationRules.CapacityExceeded full) {
+                assertEquals(512, i);
+                assertFalse(rules.covers(addr));
+                assertTrue(rules.covers(InetAddress.getByName("198.18.0.1")));
+                // Only the first entry has expired. Two new answers still exceed the cap.
+                rules.observe(query, 20, false, 30000);
+                response.addRecord(new ARecord(name, DClass.IN, 30,
+                        InetAddress.getByName("198.18.2.1")), Section.ANSWER);
+                try {
+                    rules.observe(envelope(response.toWire(), true), 20, true, 30000);
+                    fail("Expected a two-address overflow");
+                } catch (DestinationRules.CapacityExceeded expected) {
+                    assertTrue(rules.observe(null, 0, false, 30000));
+                    assertFalse(rules.covers(InetAddress.getByName("198.18.0.0")));
+                    assertTrue(rules.covers(InetAddress.getByName("198.18.0.1")));
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+<resources>
+    <string name="gp_session">GlobalProtect 会话</string>
+    <string name="gp_remember">记住登录状态</string>
+    <string name="gp_remember_hint">在此设备上加密保存门户票据。服务器可能会使票据提前失效。</string>
+    <string name="gp_duration">保存时长</string>
+    <string name="gp_gateway">重用上次的网关</string>
+    <string name="gp_auto">自动重连</string>
+    <string name="gp_auto_hint">连接中断后，最多重试五分钟。</string>
+    <string name="gp_clear">清除已保存的登录状态</string>
+    <string name="gp_cleared">已清除登录状态</string>
+    <string-array name="gp_hours">
+        <item>1 小时</item>
+        <item>4 小时</item>
+        <item>8 小时</item>
+        <item>12 小时</item>
+        <item>24 小时</item>
+    </string-array>
+</resources>

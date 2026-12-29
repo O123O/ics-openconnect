@@ -112,7 +112,16 @@ public class VPNLog {
 		}
 	}
 
+	static boolean sensitive(String message) {
+		String line = message.toLowerCase(java.util.Locale.ROOT);
+		return line.contains("cookie:") || line.contains("cookie=") || line.contains("token=")
+				|| line.contains("globalprotectcallback:") || line.contains("samlrequest")
+				|| line.contains("response was:") || line.contains("saml-request")
+				|| line.contains("samlresponse") || line.contains("passwd=");
+	}
+
 	public void add(int level, String msg) {
+		if (sensitive(msg)) return;
 		VPNLogItem li = new VPNLogItem(level, msg);
 		circ.add(li);
 		while (circ.size() > MAX_ENTRIES) {
@@ -173,7 +182,8 @@ public class VPNLog {
 
 			circ.clear();
 			for (; records > 0; records--) {
-				circ.add((VPNLogItem)s.readObject());
+				VPNLogItem item = (VPNLogItem)s.readObject();
+				if (!sensitive(item.toString())) circ.add(item);
 			}
 			s.close();
 			ret = 0;

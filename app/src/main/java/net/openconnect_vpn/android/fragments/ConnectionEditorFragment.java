@@ -33,6 +33,8 @@ import net.openconnect_vpn.android.ShowTextPreference;
 import net.openconnect_vpn.android.TokenImportActivity;
 import net.openconnect_vpn.android.VpnProfile;
 import net.openconnect_vpn.android.core.ProfileManager;
+import net.openconnect_vpn.android.core.AppRouting;
+import net.openconnect_vpn.android.core.GpSession;
 
 import android.app.Dialog;
 import android.content.pm.PackageManager;
@@ -53,6 +55,7 @@ import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
 import android.widget.TextView;
 import android.net.Uri;
+import net.openconnect_vpn.android.core.DestinationRules;
 
 public class ConnectionEditorFragment extends PreferenceFragment
 		implements OnSharedPreferenceChangeListener {
@@ -79,6 +82,28 @@ public class ConnectionEditorFragment extends PreferenceFragment
         // Load the preferences from an XML resource
         addPreferencesFromResource(R.xml.pref_openconnect);
         setClickListeners();
+        findPreference(DestinationRules.ACTIVE).setEnabled(android.os.Build.VERSION.SDK_INT >= 33);
+        for (String key : new String[]{DestinationRules.DOMAINS, DestinationRules.NETWORKS}) {
+            findPreference(key).setOnPreferenceChangeListener((pref, value) -> {
+                boolean domains = DestinationRules.DOMAINS.equals(key);
+                if (DestinationRules.valid(domains ? (String)value : "", domains ? "" : (String)value))
+                    return true;
+                android.widget.Toast.makeText(getActivity(), R.string.destination_invalid,
+                        android.widget.Toast.LENGTH_LONG).show();
+                return false;
+            });
+        }
+        updateSplitControls(mPrefs.getSharedPreferences());
+        findPreference("gp_clear").setOnPreferenceClickListener(pref -> {
+            new GpSession(getActivity(), mProfile.mPrefs).clear();
+            android.widget.Toast.makeText(getActivity(), R.string.gp_cleared,
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return true;
+        });
+        findPreference("app_routing").setOnPreferenceClickListener(pref -> {
+            AppRoutingDialog.create(mUUID).show(getFragmentManager(), "app_routing");
+            return true;
+        });
 
         // FIXME: populate the vpn_protocol list dynamically using mOC.getSupportedProtocols()
         // Preference = (ListPreference)mPrefs.findPreference("vpn_protocol");
@@ -92,6 +117,9 @@ public class ConnectionEditorFragment extends PreferenceFragment
     @Override
 	public void onResume() {
         super.onResume();
+        updatePref(mPrefs.getSharedPreferences(), AppRouting.MODE);
+        updatePref(mPrefs.getSharedPreferences(), GpSession.HOURS);
+        findPreference("gp_session").setEnabled("gp".equals(mProfile.mPrefs.getString("vpn_protocol", "")));
         getPreferenceScreen().getSharedPreferences()
                 .registerOnSharedPreferenceChangeListener(this);
     }
@@ -103,7 +131,19 @@ public class ConnectionEditorFragment extends PreferenceFragment
                 .unregisterOnSharedPreferenceChangeListener(this);
     }
 
+    private void updateSplitControls(SharedPreferences sp) {
+        boolean manual = !sp.getBoolean(DestinationRules.ACTIVE, false);
+        findPreference("split_tunnel_mode").setEnabled(manual);
+        findPreference("split_tunnel_networks").setEnabled(manual &&
+                !"auto".equals(sp.getString("split_tunnel_mode", "auto")));
+    }
+
     private void updatePref(SharedPreferences sp, String key) {
+        if (DestinationRules.ACTIVE.equals(key) || "split_tunnel_mode".equals(key)) updateSplitControls(sp);
+        if (AppRouting.MODE.equals(key) || AppRouting.APPS.equals(key)) {
+            findPreference("app_routing").setSummary(AppRouting.summary(getActivity(), sp));
+            return;
+        }
         String value;
         try {
             value = sp.getString(key, "");
@@ -127,7 +167,8 @@ public class ConnectionEditorFragment extends PreferenceFragment
 					pref.setSummary(value);
 				}
 			}
-			if (pref instanceof EditTextPreference) {
+			if (pref instanceof EditTextPreference && !DestinationRules.DOMAINS.equals(key)
+					&& !DestinationRules.NETWORKS.equals(key)) {
 				final EditTextPreference etpref = (EditTextPreference)pref;
 				etpref.getEditText().setOnEditorActionListener(new TextView.OnEditorActionListener() {
 					@Override
@@ -149,6 +190,7 @@ public class ConnectionEditorFragment extends PreferenceFragment
 
         /* disable_xml_post is only applicable to anyconnect */
         if (key.equals("vpn_protocol")) {
+            findPreference("gp_session").setEnabled("gp".equals(value));
             pref = findPreference("disable_xml_post");
             if (pref != null) {
                 pref.setEnabled(value.equals("anyconnect"));
@@ -163,20 +205,17 @@ public class ConnectionEditorFragment extends PreferenceFragment
             }
         }
 
-        /* similarly, if split tunnel is "auto", ignore manually entered subnets */
-        if (key.equals("split_tunnel_mode")) {
-            pref = findPreference("split_tunnel_networks");
-            if (pref != null) {
-                pref.setEnabled(!value.equals("auto"));
-            }
-        }
-
         if (key.equals("profile_name")) {
         	((ConnectionEditorActivity)getActivity()).setProfileName(value);
         }
     }
 
 	public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
+		if ((GpSession.ENABLED.equals(key) && !sp.getBoolean(key, true)) ||
+				"server_address".equals(key) || "vpn_protocol".equals(key) ||
+				"reported_os".equals(key) || "sni".equals(key)) {
+			new GpSession(getActivity(), sp).clear();
+		}
 		updatePref(sp, key);
 	}
 

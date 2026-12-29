@@ -29,6 +29,7 @@ package net.openconnect_vpn.android.core;
 import android.Manifest.permission;
 import android.annotation.SuppressLint;
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
@@ -124,6 +125,11 @@ public class OpenVpnService extends VpnService {
 
 	@Override
 	public void onCreate() {
+		super.onCreate();
+		if (Build.VERSION.SDK_INT >= 26) {
+			getSystemService(NotificationManager.class).createNotificationChannel(
+					new NotificationChannel("vpn", "VPN", NotificationManager.IMPORTANCE_LOW));
+		}
 		// Restore service state from disk if available
 		// This gets overwritten if somebody calls startService()
 		mPrefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
@@ -180,7 +186,9 @@ public class OpenVpnService extends VpnService {
 		filter.addAction(DeviceStateReceiver.PREF_CHANGED);
 		filter.addAction(Intent.ACTION_SCREEN_OFF);
 		filter.addAction(Intent.ACTION_SCREEN_ON);
-		mDeviceStateReceiver = new DeviceStateReceiver(management, mPrefs);
+		mDeviceStateReceiver = new DeviceStateReceiver(management, mPrefs,
+				!"gp".equals(profile.mPrefs.getString("vpn_protocol", "")) ||
+				profile.mPrefs.getBoolean(GpSession.AUTO, true));
 		if (android.os.Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
 			registerReceiver(mDeviceStateReceiver, filter, Context.RECEIVER_EXPORTED);
 		else
@@ -276,6 +284,14 @@ public class OpenVpnService extends VpnService {
 		// stopSelfResult(most_recent_startId) will kill the service
 		// stopSelfResult(previous_startId) will not
 		mStartId = startId;
+		// Keep the VPN service alive while the user signs in outside the app.
+		if (Build.VERSION.SDK_INT >= 26) {
+			startForeground(2, new Notification.Builder(this, "vpn")
+					.setSmallIcon(R.drawable.ic_stat_vpn)
+					.setContentTitle(profile.mName)
+					.setContentIntent(getMainActivityIntent())
+					.setOngoing(true).build());
+		}
 
         mVPN = new OpenConnectManagementThread(getApplicationContext(), profile, this);
         mVPNThread = new Thread(mVPN, "OpenVPNManagementThread");
@@ -359,7 +375,8 @@ public class OpenVpnService extends VpnService {
 		if (mDialog != null && mActivityConnections == 0 && !mNotificationActive) {
 			mNotificationActive = true;
 
-			Notification.Builder builder = new Notification.Builder(this)
+			Notification.Builder builder = (Build.VERSION.SDK_INT >= 26
+					? new Notification.Builder(this, "vpn") : new Notification.Builder(this))
 		            .setSmallIcon(R.drawable.ic_stat_vpn)
 		            .setContentTitle(getString(R.string.notification_input_needed))
 		            .setContentText(getString(R.string.notification_touch_here))
@@ -379,7 +396,7 @@ public class OpenVpnService extends VpnService {
 		mHandler.post(new Runnable() {
 			@Override
 			public void run() {
-				Intent vpnstatus = new Intent(ACTION_VPN_STATUS);
+				Intent vpnstatus = new Intent(ACTION_VPN_STATUS).setPackage(getPackageName());
 				vpnstatus.putExtra(EXTRA_CONNECTION_STATE, mConnectionState);
 				vpnstatus.putExtra(EXTRA_UUID, mUUID);
 				sendBroadcast(vpnstatus, permission.ACCESS_NETWORK_STATE);
@@ -417,7 +434,8 @@ public class OpenVpnService extends VpnService {
 		return ret;
 	}
 
-	public synchronized void threadDone() {
+	public synchronized void threadDone(OpenConnectManagementThread source) {
+		if (mVPN != source) return;
 		final int startId = mStartId;
 
 		Log.i(TAG, "VPN thread has terminated");
@@ -429,13 +447,15 @@ public class OpenVpnService extends VpnService {
 				if (stopSelfResult(startId) == false) {
 					Log.w(TAG, "not stopping service due to startId mismatch");
 				} else {
+					stopForeground(true);
 					unregisterReceivers();
 				}
 			}
 		});
 	}
 
-	public synchronized void setConnectionState(int state) {
+	public synchronized void setConnectionState(OpenConnectManagementThread source, int state) {
+		if (mVPN != source) return;
 		if (state == OpenConnectManagementThread.STATE_CONNECTED &&
 				mConnectionState != OpenConnectManagementThread.STATE_CONNECTED) {
 			startTime = new Date();

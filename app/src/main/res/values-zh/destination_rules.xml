@@ -1,0 +1,13 @@
+<resources>
+    <string name="destination_title">目标路由规则</string>
+    <string name="destination_enable">仅代理选定的目标</string>
+    <string name="destination_hint">覆盖分流设置。VPN DNS、10.0.0.0/8、网关下发的私有子网和匹配规则的目标通过 VPN，其余 IPv4 流量直连。仅支持 IPv4 的 VPN 会阻止 IPv6。重新连接后生效。</string>
+    <string name="destination_domains">VPN 域名</string>
+    <string name="destination_domains_hint">用英文逗号分隔，例如 example.org, *.example.org 分别匹配主域名和子域名。仅根据可见的 VPN DNS UDP 响应更新路由。加密 DNS 可能绕过匹配，共用 IP 的其他网站也会受影响。</string>
+    <string name="destination_networks">其他 VPN IP 和子网</string>
+    <string name="destination_networks_hint">用英文逗号分隔，例如 192.0.2.5, 198.51.100.0/24。IPv6 规则需要 VPN 支持 IPv6。</string>
+    <string name="destination_invalid">请检查域名、通配符、IP 和网络前缀，用英文逗号分隔规则。</string>
+    <string name="destination_error">请检查目标规则。此模式需要 Android 13 或更高版本、VPN IPv4 和 VPN DNS。IPv6 规则需要 VPN 支持 IPv6。</string>
+    <string name="destination_limit">VPN 路由数量已达上限。在路由过期前将阻止新的匹配 DNS 响应。</string>
+    <string name="destination_failed">Android 无法更新路由，VPN 已停止。</string>
+</resources>

@@ -44,6 +44,7 @@ public class DeviceStateReceiver extends BroadcastReceiver {
     private SharedPreferences mPrefs;
     private boolean mPauseOnScreenOff;
     private boolean mNetchangeReconnect;
+    private final boolean automatic;
 
     private boolean mScreenOff;
     private boolean mNetworkOff;
@@ -51,8 +52,8 @@ public class DeviceStateReceiver extends BroadcastReceiver {
     private boolean mKeepaliveActive;
     private boolean mPaused;
 
-    public DeviceStateReceiver(OpenVPNManagement management, SharedPreferences prefs) {
-        super();
+    public DeviceStateReceiver(OpenVPNManagement management, SharedPreferences prefs, boolean automatic) {
+        this.automatic = automatic;
         mManagement = management;
         mPrefs = prefs;
         readPrefs();
@@ -105,11 +106,16 @@ public class DeviceStateReceiver extends BroadcastReceiver {
         NetworkInfo networkInfo = conn.getActiveNetworkInfo();
 
         if (networkInfo == null || networkInfo.getState() != State.CONNECTED) {
-        	mNetworkOff = true;
+            if (!automatic) {
+                mManagement.stopVPN();
+                return;
+            }
+            if (!mNetworkOff) mManagement.networkLost();
+            mNetworkOff = true;
         } else {
         	int networkType = networkInfo.getType();
         	if (mNetworkType != -1 && mNetworkType != networkType) {
-        		if (!mPaused && mNetchangeReconnect) {
+                if (automatic && !mPaused && mNetchangeReconnect) {
         			Log.i(TAG, "reconnecting due to network type change");
         			mManagement.reconnect();
         		}

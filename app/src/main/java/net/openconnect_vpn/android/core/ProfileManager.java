@@ -200,7 +200,17 @@ public class ProfileManager {
 		return mContext.getFilesDir().getPath() + File.separator;
 	}
 
+	private static void invalidateCredential(VpnProfile profile, String key) {
+		if ("ca_certificate".equals(key) || "user_certificate".equals(key) || "private_key".equals(key))
+			new GpSession(mContext, profile.mPrefs).clear();
+	}
+
 	public synchronized static void deleteFilePref(VpnProfile profile, String key) {
+		invalidateCredential(profile, key);
+		removeFile(profile, key);
+	}
+
+	private static void removeFile(VpnProfile profile, String key) {
 		String oldVal = profile.mPrefs.getString(key, null);
 		if (getCertFilename(profile, key).equals(oldVal)) {
 			File f = new File(getCertPath() + oldVal);
@@ -211,6 +221,8 @@ public class ProfileManager {
 	}
 
 	public synchronized static String storeFilePref(VpnProfile profile, String key, Uri fromPath) {
+		// The editor can be paused during import, and overwrites keep the same filename.
+		invalidateCredential(profile, key);
 		String filename = getCertFilename(profile, key);
 		String toPath = getCertPath() + filename;
 
@@ -248,15 +260,18 @@ public class ProfileManager {
 		}
 
 		for (String key : fileSelectKeys) {
-			deleteFilePref(profile, key);
+			removeFile(profile, key);
 		}
 
-		mProfiles.remove(uuid);
-
-		File f = new File(mContext.getApplicationInfo().dataDir + File.separator +
-				"shared_prefs" + File.separator + PROFILE_PFX + uuid + ".xml");
-
-		if (f.delete()) {
+		new GpSession(mContext, profile.mPrefs).clear();
+		// Drain pending apply() writes, including the session generation change.
+		if (!profile.mPrefs.edit().commit()) return false;
+		String name = getPrefsName(uuid);
+		boolean deleted = android.os.Build.VERSION.SDK_INT >= 24
+				? mContext.deleteSharedPreferences(name)
+				: new File(mContext.getApplicationInfo().dataDir, "shared_prefs/" + name + ".xml").delete();
+		if (deleted) {
+			mProfiles.remove(uuid);
 			Log.i(TAG, "deleted profile " + uuid);
 			return true;
 		} else {

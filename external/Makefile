@@ -95,7 +95,7 @@ $(ARCH_CURL_TARGETS) : %/curl : %/sysroot curl/configure
 			--prefix=/ --host=$(TRIPLET_$*) --disable-shared \
 			--enable-static --with-gnutls --without-libpsl \
 			CFLAGS="$(CFLAGS_$*) -fvisibility=default -fPIE" \
-			LDFLAGS="-rdynamic -fPIE -pie" \
+			LDFLAGS="-Wl,-z,max-page-size=16384 -rdynamic -fPIE -pie" \
 			LIBS="$(shell $(call pkg_config,$*) --static --libs gnutls)"
 	$(call set_build_env,$*) $(MAKE) -C $*/build-curl
 	$(call set_build_env,$*) $(MAKE) -C $*/build-curl install-strip \
@@ -114,19 +114,20 @@ $(ARCH_STOKEN_TARGETS) : %/libstoken.so : %/sysroot stoken/configure
 			--enable-shared --without-gtk \
 			--with-java=$(call get_sysroot,$*)/include \
 			--enable-jni-standalone --disable-symvers \
-                        CFLAGS="$(CFLAGS_$*)" LDFLAGS="-Wl,--strip-debug"
+			CFLAGS="$(CFLAGS_$*) -ffile-prefix-map=$(TOPDIR)=." LDFLAGS="-Wl,--strip-debug,-z,max-page-size=16384"
 	$(call set_build_env,$*) $(MAKE) -C $*/build-stoken
 	$(call set_build_env,$*) $(MAKE) -C $*/build-stoken install-strip \
 		DESTDIR=$(TOPDIR)/$*/out
 	cp -L $*/out/lib/libstoken.so $*/
 
-$(ARCH_OC_TARGETS) : %/libopenconnect.so :
+$(ARCH_OC_TARGETS) : %/libopenconnect.so : gp-saml.patch
 	rm -rf $*/openconnect
 	mkdir -p $*/openconnect
 	cp -a openconnect $*/
+	patch -d $*/openconnect -p1 < gp-saml.patch
 	ls -la $*/openconnect
 	$(MAKE) -C $*/openconnect/android sources
-	$(MAKE) -C $*/openconnect/android ARCH=$* NDK=$(NDK)
+	$(MAKE) -C $*/openconnect/android ARCH=$* NDK=$(NDK) EXTRA_LDFLAGS="-Wl,-z,max-page-size=16384"
 	cp -Lf $*/openconnect/android/$(TRIPLET_$*)/out/lib/libopenconnect.so $@
 
 # use openconnect to run make-standalone-toolchain.sh and install

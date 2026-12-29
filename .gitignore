@@ -23,3 +23,13 @@ x86_64/
 
 external/.openconnect-sources
 external/curl/
+
+# Local Android signing material and packaged artifacts
+/app/release.properties
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.apk
+*.aab
+*.idsig

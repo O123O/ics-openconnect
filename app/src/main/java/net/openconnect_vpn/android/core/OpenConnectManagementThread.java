@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Formatter;
 import java.util.HashMap;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -43,6 +44,9 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.preference.PreferenceManager;
 import android.util.Base64;
@@ -75,15 +79,29 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	private String mServerAddr;
 
 	private LibOpenConnect mOC;
+	private ParcelFileDescriptor tunnel;
+	private AppRouting appRouting;
+	private DestinationRules destinations;
+	private LibOpenConnect.IPInfo connectionInfo;
 	private boolean mAuthgroupSet = false;
 	private String mLastFormDigest;
 	private HashMap<String,Boolean> mAcceptedCerts = new HashMap<String,Boolean>();
 	private HashMap<String,Boolean> mRejectedCerts = new HashMap<String,Boolean>();
 	private boolean mAuthDone = false;
 
+	private final Object mMainloopLock = new Object();
+	private final GpRetryWindow retries = new GpRetryWindow();
+	private final Handler timer = new Handler(Looper.getMainLooper());
+	private final Runnable expireRetries = () -> {
+		synchronized (mMainloopLock) {
+			if (retries.expired(SystemClock.elapsedRealtime())) stopVPN();
+		}
+	};
+
 	private boolean mRequestPause;
-	private boolean mRequestDisconnect;
-	private Object mMainloopLock = new Object();
+	private volatile boolean mRequestDisconnect;
+	private boolean cachedAttempt, certificateException;
+
 
     public OpenConnectManagementThread(Context context, VpnProfile profile, OpenVpnService openVpnService) {
     	mContext = context;
@@ -158,7 +176,25 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		}
     }
 
+	private volatile SamlDialog saml;
+
 	private class AndroidOC extends LibOpenConnect {
+		// Called by the libopenconnect JNI bridge on the VPN thread.
+		public String[] onGlobalProtectLogin(String request, String server) {
+			SamlDialog login = new SamlDialog(mPrefs, request, server);
+			synchronized (mMainloopLock) {
+				if (mRequestDisconnect) return null;
+				saml = login;
+			}
+			setState(STATE_USER_PROMPT);
+			try {
+				return (String[])mOpenVPNService.promptUser(login);
+			} finally {
+				saml = null;
+				setState(STATE_AUTHENTICATING);
+			}
+		}
+
 		AndroidOC() {
 			super();
 		}
@@ -192,6 +228,8 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 
 		public int onValidatePeerCert(String reason) {
 			log("CALLBACK: onValidatePeerCert");
+			certificateException = true;
+			if (cachedAttempt) return -1;
 
 			// This can be called repeatedly on the same (re)connection attempt
 			String hash = getPeerCertSHA1().toLowerCase(Locale.US);
@@ -254,6 +292,82 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			return response;
 		}
 
+		// The native TUN loop is paused in this callback. Replace its descriptor
+		// before passing the DNS answer to the resolver, keeping GP authenticated.
+		private long lastWarning = -60000;
+
+		public int onDnsPacket(byte[] packet, int udp, boolean incoming) {
+			try {
+				if (!destinations.observe(packet, udp, incoming, SystemClock.elapsedRealtime()))
+					return DestinationRules.DELIVER;
+				if (replaceTunnel()) return DestinationRules.DELIVER;
+			} catch (DestinationRules.CapacityExceeded full) {
+				long now = SystemClock.elapsedRealtime();
+				if (now - lastWarning >= 60000) {
+					lastWarning = now;
+					timer.post(() -> android.widget.Toast.makeText(mContext, R.string.destination_limit,
+							android.widget.Toast.LENGTH_LONG).show());
+				}
+				return DestinationRules.DROP;
+			} catch (Exception failure) {
+				log("Destination route update failed (" + failure.getClass().getSimpleName() + ")");
+			}
+			if (!mRequestDisconnect) timer.post(() -> android.widget.Toast.makeText(mContext,
+					R.string.destination_failed, android.widget.Toast.LENGTH_LONG).show());
+			return DestinationRules.STOP;
+		}
+
+		private boolean replaceTunnel() throws Exception {
+			VpnService.Builder next = mOpenVPNService.getVpnServiceBuilder();
+			if (mRequestDisconnect || !appRouting.apply(mContext.getPackageManager(), next))
+				return false;
+			setIPInfo(next);
+			ParcelFileDescriptor replacement = next.establish();
+			if (replacement == null) return false;
+			ParcelFileDescriptor previous = tunnel;
+			tunnel = replacement;
+			try {
+				return setupTunFD(replacement.getFd()) == 0;
+			} finally {
+				previous.close();
+			}
+		}
+
+		private boolean refreshRoutes() {
+			if (destinations == null) return true;
+			try {
+				LibOpenConnect.IPInfo ip = getIPInfo();
+				LibOpenConnect.IPInfo old = connectionInfo;
+				if (ip.MTU == old.MTU && Objects.equals(ip.addr, old.addr)
+						&& Objects.equals(ip.addr6, old.addr6) && Objects.equals(ip.netmask, old.netmask)
+						&& Objects.equals(ip.netmask6, old.netmask6) && Objects.equals(ip.domain, old.domain)
+						&& ip.DNS.equals(old.DNS) && ip.splitIncludes.equals(old.splitIncludes)) return true;
+				destinations = destinations.refreshed(ip, SystemClock.elapsedRealtime());
+				connectionInfo = ip;
+				if (!replaceTunnel()) return false;
+				mOpenVPNService.setIPInfo(ip, getHostname(), getIdleTimeout());
+				return true;
+			} catch (Exception failed) {
+				log("Could not update VPN routing after reconnect");
+				return false;
+			}
+		}
+
+		// Called before each native TCP reconnect, including the first.
+		public boolean onRetryAllowed() {
+			synchronized (mMainloopLock) {
+				return !mRequestDisconnect && startRetryTimer();
+			}
+		}
+
+		@Override public void onReconnected() {
+			synchronized (mMainloopLock) {
+				if (retries.expired(SystemClock.elapsedRealtime())) stopVPN();
+				resetRetryTimer();
+			}
+			if (!mRequestDisconnect && !refreshRoutes()) stopVPN();
+		}
+
 		public void onProgress(int level, String msg) {
 			mOpenVPNService.log(level, "LIB: " + msg.trim());
 		}
@@ -273,22 +387,24 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	public void run() {
 		logStats();
 
-		if (!runVPN()) {
-			log("VPN terminated with errors");
+		try {
+			if (!runVPN()) log("VPN terminated with errors");
+		} catch (RuntimeException e) {
+			log("VPN setup failed (" + e.getClass().getSimpleName() + ")");
+		} finally {
+			setState(STATE_DISCONNECTED);
+			synchronized (mMainloopLock) {
+				resetRetryTimer();
+				if (mOC != null) mOC.destroy();
+				mOC = null;
+			}
+			UserDialog.clearDeferredPrefs();
+			mOpenVPNService.threadDone(this);
 		}
-		setState(STATE_DISCONNECTED);
-
-		synchronized (mMainloopLock) {
-			mOC.destroy();
-			mOC = null;
-		}
-		UserDialog.clearDeferredPrefs();
-
-		mOpenVPNService.threadDone();
 	}
 
 	private synchronized void setState(int state) {
-		mOpenVPNService.setConnectionState(state);
+		mOpenVPNService.setConnectionState(this, state);
 	}
 
 	/* if the wrapper script starts with "#!/path/to/nonexistent/file", use /system/bin/sh instead */
@@ -442,7 +558,11 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				PATH = mFilesDir + ":" + PATH;
 			}
 			s = prefToTempFile("custom_csd_wrapper", true);
-			mOC.setCSDWrapper(s != null ? s : (mFilesDir + File.separator + "android_csd_" + mOC.getProtocol() + ".sh"), mCacheDir, PATH);
+			if (s == null) {
+				s = "gp".equals(mOC.getProtocol()) ? "builtin:android" :
+						mFilesDir + File.separator + "android_csd_" + mOC.getProtocol() + ".sh";
+			}
+			mOC.setCSDWrapper(s, mCacheDir, PATH);
 
 			s = prefToTempFile("ca_certificate", false);
 			if (s != null) {
@@ -470,7 +590,10 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 
 		String os = getStringPref("reported_os");
 		mOC.setReportedOS(os);
-		if (os.equals("android") || os.equals("apple-ios")) {
+		if ("gp".equals(mOC.getProtocol())) {
+			// A profile-scoped identifier avoids sharing hardware IDs across gateways.
+			mOC.setMobileInfo(android.os.Build.VERSION.RELEASE, "android", mProfile.getUUIDString());
+		} else if (os.equals("android") || os.equals("apple-ios")) {
 			// if ocserv sees the X-AnyConnect-Identifier-* "mobile headers" it
 			// will use the mobile-idle-timeout instead of idle-timeout
 			mOC.setMobileInfo("1.0", os, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
@@ -551,7 +674,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			log("ROUTE: 0.0.0.0/0");
 		}
 
-		if (ip6def && ip.netmask6 != null) {
+		if (ip6def && (ip.addr6 != null || ip.netmask6 != null)) {
 			b.addRoute("::", 0);
 			log("ROUTE: ::/0");
 		}
@@ -586,26 +709,24 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	}
 
 	private void setIPInfo(VpnService.Builder b) {
-		LibOpenConnect.IPInfo ip = mOC.getIPInfo();
+		LibOpenConnect.IPInfo ip = connectionInfo;
 		CIDRIP cdr;
 		int minMtu = 576;
 
 		/* IP + MTU */
 
-		if (ip.addr != null && ip.netmask != null) {
-			cdr = new CIDRIP(ip.addr, ip.netmask);
+		if (ip.addr != null) {
+			cdr = ip.netmask == null ? new CIDRIP(ip.addr, 32) : new CIDRIP(ip.addr, ip.netmask);
 			b.addAddress(cdr.mIp, cdr.len);
 			log("IPv4: " + cdr.mIp + "/" + cdr.len);
 		}
-		if (ip.netmask6 != null) {
-			String ss[] = ip.netmask6.split("/");
-			if (ss.length == 2) {
-				int netmask = Integer.parseInt(ss[1]);
-				b.addAddress(ss[0], netmask);
-				log("IPv6: " + ip.netmask6);
-				/* RFC 2460 */
-				minMtu = 1280;
-			}
+		String ipv6 = ip.netmask6 != null && ip.netmask6.contains("/") ? ip.netmask6 : ip.addr6;
+		if (ipv6 != null) {
+			String[] parts = ipv6.split("/");
+			int prefix = parts.length == 2 ? Integer.parseInt(parts[1]) : 128;
+			b.addAddress(parts[0], prefix);
+			log("IPv6: " + parts[0] + "/" + prefix);
+			minMtu = 1280;
 		}
 
 		if (ip.MTU < minMtu) {
@@ -621,7 +742,10 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		ArrayList<String> subnets = new ArrayList<String>(), dns = ip.DNS;
 		String domain = ip.domain;
 
-		if (getStringPref("split_tunnel_mode").equals("on_vpn_dns")) {
+		if (destinations != null) {
+			destinations.apply(b);
+			dns = new ArrayList<>();
+		} else if (getStringPref("split_tunnel_mode").equals("on_vpn_dns")) {
 			getSubnetPref(subnets);
 		} else if (getStringPref("split_tunnel_mode").equals("on_uplink_dns")) {
 			getSubnetPref(subnets);
@@ -630,6 +754,16 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		} else {
 			subnets = ip.splitIncludes;
 			addDefaultRoutes(b, ip, subnets);
+			if (android.os.Build.VERSION.SDK_INT >= 33) {
+				for (String excluded : ip.splitExcludes) {
+					String cidr = excluded.trim();
+					if (!cidr.contains("/")) cidr += cidr.contains(":") ? "/128" : "/32";
+					if (!cidr.contains(":")) cidr = new CIDRIP(cidr).toString();
+					String[] parts = cidr.split("/");
+					b.excludeRoute(new android.net.IpPrefix(android.net.InetAddresses.parseNumericAddress(parts[0]),
+							Integer.parseInt(parts[1])));
+				}
+			}
 		}
 		addSubnetRoutes(b, ip, subnets);
 
@@ -646,11 +780,12 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			}
 		}
 		if (domain != null) {
-			b.addSearchDomain(domain);
+			for (String suffix : domain.trim().split("\\s+"))
+				if (!suffix.isEmpty()) b.addSearchDomain(suffix);
 			log("DOMAIN: " + domain);
 		}
 
-		mOpenVPNService.setIPInfo(ip, mOC.getHostname(), mOC.getIdleTimeout());
+
 	}
 
 	private void errorAlert(String message) {
@@ -700,16 +835,48 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				mOC = new AndroidOC();
 		}
 
-		if (setPreferences() == false) {
+		VpnService.Builder b = mOpenVPNService.getVpnServiceBuilder();
+		appRouting = new AppRouting(mPrefs);
+		if (!appRouting.apply(mContext.getPackageManager(), b)) {
+			setState(STATE_USER_PROMPT);
+			errorAlert(mContext.getString(R.string.route_invalid));
 			return false;
 		}
 
-		if (mOC.parseURL(mServerAddr) != 0) {
-			log("Error parsing server address");
-			errorAlert(mContext.getString(R.string.error_invalid_hostname, mServerAddr));
-			return false;
+		boolean gp = "gp".equals(getStringPref("vpn_protocol"));
+		boolean automatic = !gp || mPrefs.getBoolean(GpSession.AUTO, true);
+		GpSession session = gp && mPrefs.getBoolean(GpSession.ENABLED, true)
+				? new GpSession(mContext, mPrefs) : null;
+		GpSession.Ticket ticket = session == null ? null : session.read(System.currentTimeMillis());
+		String[] issued = new String[3];
+		int ret;
+		for (;;) {
+			if (mRequestDisconnect || !setPreferences()) return false;
+			cachedAttempt = ticket != null;
+			boolean direct = cachedAttempt && !ticket.gateway.isEmpty();
+			if (mOC.parseURL(direct ? ticket.gateway : mServerAddr) != 0) {
+				errorAlert(mContext.getString(R.string.error_invalid_hostname, mServerAddr));
+				return false;
+			}
+			if (cachedAttempt) log("Trying saved GlobalProtect sign-in");
+			ret = session == null ? mOC.obtainCookie() :
+					GpSession.authenticate(mOC, cachedAttempt ? ticket.fields : null, direct, issued);
+			if (!cachedAttempt || mRequestDisconnect) break;
+			if (!GpSession.rejected(ret) && !certificateException) break;
+
+			// Never carry a rejected gateway's state into the new portal login.
+			log("Saved sign-in unavailable. Starting a fresh login.");
+			session.clear();
+			session = new GpSession(mContext, mPrefs);
+			ticket = null;
+			certificateException = false;
+			synchronized (mMainloopLock) {
+				if (mRequestDisconnect) return false;
+				mOC.destroy();
+				mOC = userAgent == null ? new AndroidOC() : new AndroidOC(userAgent);
+			}
 		}
-		int ret = mOC.obtainCookie();
+		if (mRequestDisconnect) return false;
 		if (ret < 0) {
 			// don't pop up an alert if the user rejected the server cert
 			if (mRejectedCerts.isEmpty() && !mRequestDisconnect) {
@@ -736,49 +903,73 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			return false;
 		}
 
-		VpnService.Builder b = mOpenVPNService.getVpnServiceBuilder();
-		setIPInfo(b);
-
-		ParcelFileDescriptor pfd;
+		connectionInfo = mOC.getIPInfo();
+		if (mPrefs.getBoolean(DestinationRules.ACTIVE, false)) {
+			try {
+				if (Build.VERSION.SDK_INT < 33) throw new IllegalArgumentException();
+				destinations = new DestinationRules(getStringPref(DestinationRules.DOMAINS),
+						getStringPref(DestinationRules.NETWORKS), connectionInfo);
+			} catch (IllegalArgumentException invalid) {
+				errorAlert(mContext.getString(R.string.destination_error));
+				return false;
+			}
+		}
 		try {
-			pfd = b.establish();
+			setIPInfo(b);
+			mOpenVPNService.setIPInfo(connectionInfo, mOC.getHostname(), mOC.getIdleTimeout());
+			tunnel = b.establish();
 		} catch (Exception e) {
 			log("Exception during establish(): " + e.getLocalizedMessage());
+			errorAlert("Could not configure Android VPN. See the connection log.");
 			return false;
 		}
 
-		if (pfd == null || mOC.setupTunFD(pfd.getFd()) != 0) {
-			log("Error setting up tunnel fd");
-			errorAlert();
-			return false;
-		}
-		setState(STATE_CONNECTED);
-		updateStatPref("connect");
-
-		if(getBoolPref("use_dtls"))
-			mOC.setupDTLS(60);
-
-		while (true) {
-			if (mOC.mainloop(300, LibOpenConnect.RECONNECT_INTERVAL_MIN) < 0) {
-				break;
+		try {
+			if (tunnel == null || mOC.setupTunFD(tunnel.getFd()) != 0) {
+				log("Error setting up tunnel fd");
+				errorAlert();
+				return false;
 			}
-			synchronized (mMainloopLock) {
-				if (mRequestDisconnect) {
-					// let the library send the BYE packet and wrap up
-					continue;
+			if (session != null && !certificateException && !mRequestDisconnect) {
+				String gateway = GpSession.gateway(mOC.getDNSName(), mOC.getPort());
+				if (session.save(gateway, issued, System.currentTimeMillis(), ticket))
+					log("Saved GlobalProtect sign-in for reconnect");
+				else if (issued[0] == null)
+					log("No reusable portal ticket available");
+			}
+			java.util.Arrays.fill(issued, null);
+			if (ticket != null) java.util.Arrays.fill(ticket.fields, null);
+			setState(STATE_CONNECTED);
+			updateStatPref("connect");
+
+			if(getBoolPref("use_dtls"))
+				mOC.setupDTLS(60);
+
+			if (gp && automatic) GpSession.watchRetries(mOC);
+			if (destinations != null) DestinationRules.watchDns(mOC);
+			while (true) {
+				if (mOC.mainloop(automatic ? GpRetryWindow.SECONDS : -1, LibOpenConnect.RECONNECT_INTERVAL_MIN) < 0) {
+					break;
 				}
-				while (mRequestPause) {
-					try {
-						mMainloopLock.wait();
-					} catch (InterruptedException e) {
+				synchronized (mMainloopLock) {
+					if (mRequestDisconnect) {
+						// let the library send the BYE packet and wrap up
+						continue;
+					}
+					while (mRequestPause) {
+						try {
+							mMainloopLock.wait();
+						} catch (InterruptedException e) {
+						}
 					}
 				}
 			}
-		}
 
-		try {
-			pfd.close();
-		} catch (IOException e) {
+		} finally {
+			if (tunnel != null) {
+				try { tunnel.close(); } catch (IOException ignored) {}
+				tunnel = null;
+			}
 		}
 		return true;
 	}
@@ -791,6 +982,27 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			if (mOC != null) {
 				mOC.pause();
 			}
+		}
+	}
+
+	// Guarded by mMainloopLock. Repeated notifications never extend the deadline.
+	private boolean startRetryTimer() {
+		long remaining = retries.remaining(SystemClock.elapsedRealtime());
+		if (remaining == 0) return false;
+		timer.removeCallbacks(expireRetries);
+		timer.postDelayed(expireRetries, remaining);
+		return true;
+	}
+
+	private void resetRetryTimer() {
+		timer.removeCallbacks(expireRetries);
+		retries.reset();
+	}
+
+	@Override public void networkLost() {
+		synchronized (mMainloopLock) {
+			if ("gp".equals(getStringPref("vpn_protocol")) && !mRequestDisconnect &&
+					!startRetryTimer()) stopVPN();
 		}
 	}
 
@@ -809,6 +1021,10 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	public void resume() {
 		log("RESUME");
 		synchronized (mMainloopLock) {
+			if (retries.expired(SystemClock.elapsedRealtime())) {
+				stopVPN();
+				return;
+			}
 			if (mRequestPause) {
 				mRequestPause = false;
 				mMainloopLock.notify();
@@ -825,6 +1041,8 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			}
 			mRequestDisconnect = true;
 			mRequestPause = false;
+			SamlDialog login = saml;
+			if (login != null) login.complete(null);
 			mOC.cancel();
 			mMainloopLock.notify();
 		}

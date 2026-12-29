@@ -1,0 +1,25 @@
+<resources>
+    <string name="gp_session">GlobalProtect session</string>
+    <string name="gp_remember">Remember sign-in</string>
+    <string name="gp_remember_hint">Save the encrypted portal ticket on this device. The server may expire it sooner.</string>
+    <string name="gp_duration">Remember for</string>
+    <string name="gp_gateway">Reuse last gateway</string>
+    <string name="gp_auto">Automatic reconnect</string>
+    <string name="gp_auto_hint">Retry a lost connection for up to five minutes.</string>
+    <string name="gp_clear">Clear saved sign-in</string>
+    <string name="gp_cleared">Saved sign-in cleared</string>
+    <string-array name="gp_hours">
+        <item>1 hour</item>
+        <item>4 hours</item>
+        <item>8 hours</item>
+        <item>12 hours</item>
+        <item>24 hours</item>
+    </string-array>
+    <string-array name="gp_hour_values" translatable="false">
+        <item>1</item>
+        <item>4</item>
+        <item>8</item>
+        <item>12</item>
+        <item>24</item>
+    </string-array>
+</resources>

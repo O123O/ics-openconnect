@@ -4,14 +4,15 @@ plugins {
 
 android {
     namespace "net.openconnect_vpn.android"
+    compileSdk 37
     defaultConfig {
+        applicationId "net.openconnect_vpn.android.gpsaml"
         minSdk 23
-        targetSdk 34
-        compileSdk 35
+        targetSdk 37
 
         versionCode 1120
-        versionName "1.12"
-        testInstrumentationRunner "android.support.test.runner.AndroidJUnitRunner"
+        versionName "1.12-gp-saml"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
     if (file("release.properties").exists()) {
         signingConfigs {
@@ -31,7 +32,7 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (file("release.properties").exists()) {
                 signingConfig signingConfigs.release
             }
@@ -41,7 +42,7 @@ android {
         includeInApk = false
         includeInBundle = false
     }
-    lintOptions {
+    lint {
         disable 'ExtraTranslation'
         disable 'IconColors'
         disable 'InconsistentArrays'
@@ -61,7 +62,8 @@ android {
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
+    implementation 'dnsjava:dnsjava:3.6.4'
     testImplementation 'junit:junit:4.13.2'
-    androidTestImplementation 'com.android.support.test:runner:1.0.2'
-    androidTestImplementation 'com.android.support.test.espresso:espresso-core:3.0.2'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.uiautomator:uiautomator:2.3.0'
 }

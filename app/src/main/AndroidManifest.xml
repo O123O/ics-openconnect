@@ -6,6 +6,8 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -21,6 +23,13 @@
 <!--        android:permissionGroup="android.permission-group.NETWORK"-->
 <!--        android:protectionLevel="dangerous" />-->
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:banner="@drawable/banner"
@@ -29,6 +38,18 @@
         android:supportsRtl="true"
         android:name="net.openconnect_vpn.android.Application"
         android:theme="@android:style/Theme.Material">
+        <activity
+            android:name=".core.SamlCallbackActivity"
+            android:theme="@android:style/Theme.Material.Dialog.Alert"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="globalprotectcallback" />
+            </intent-filter>
+        </activity>
         <activity
             android:name=".ConnectionEditorActivity" />
         <activity
@@ -101,6 +122,7 @@
         <service
             android:exported="true"
             android:name="net.openconnect_vpn.android.core.OpenVpnService"
+            android:foregroundServiceType="systemExempted"
             android:permission="android.permission.BIND_VPN_SERVICE" >
             <intent-filter>
                 <action android:name="android.net.VpnService" />
@@ -153,10 +175,9 @@
 
         <provider
             android:name=".FileProvider"
-            android:authorities="net.openconnect_vpn.android.FileProvider"
-            android:exported="true"
-            android:grantUriPermissions="true"
-            tools:ignore="ExportedContentProvider" />
+            android:authorities="${applicationId}.FileProvider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!--
         <receiver android:name="core.GetRestrictionReceiver">

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:paddingStart="20dp" android:paddingEnd="20dp" android:orientation="vertical">
+    <RadioGroup android:id="@+id/route_mode" android:layout_width="match_parent" android:layout_height="wrap_content">
+        <RadioButton android:id="@+id/route_all" android:text="@string/route_all"
+            android:layout_width="match_parent" android:layout_height="48dp" />
+        <RadioButton android:id="@+id/route_only" android:text="@string/route_only"
+            android:layout_width="match_parent" android:layout_height="48dp" />
+        <RadioButton android:id="@+id/route_except" android:text="@string/route_except"
+            android:layout_width="match_parent" android:layout_height="48dp" />
+    </RadioGroup>
+    <TextView android:id="@+id/route_count" android:paddingTop="6dp" android:paddingBottom="6dp"
+        android:layout_width="match_parent" android:layout_height="wrap_content" />
+    <EditText android:id="@+id/route_search" android:hint="@string/route_search"
+        android:inputType="textFilter" android:singleLine="true" android:imeOptions="actionDone"
+        android:layout_width="match_parent" android:layout_height="wrap_content" />
+    <ListView android:id="@+id/route_apps" android:choiceMode="multipleChoice"
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" />
+</LinearLayout>

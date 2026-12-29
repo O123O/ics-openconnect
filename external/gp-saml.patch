@@ -1,0 +1,882 @@
+--- a/jni.c
++++ b/jni.c
+@@ -443,6 +443,50 @@
+ 	return NULL;
+ }
+ 
++/* The Android UI supplies a confirmed GP sign-in result on the VPN thread. */
++static int android_gp_login(struct openconnect_info *vpn, const char *url, void *data)
++{
++	struct libctx *ctx = data;
++	JNIEnv *env = ctx->jenv;
++	jobjectArray result;
++	jstring fields[3] = { NULL };
++	const char *headers[] = { "saml-username", NULL, NULL, NULL, NULL };
++	struct oc_webview_result response = { .headers = headers };
++	int i, ret = OC_FORM_RESULT_CANCELLED;
++	jmethodID method;
++	jstring login, server;
++
++	if ((*env)->PushLocalFrame(env, 16) < 0)
++		return OC_FORM_RESULT_ERR;
++	method = get_obj_mid(ctx, ctx->jobj, "onGlobalProtectLogin",
++			     "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;");
++	if (!method)
++		goto out;
++	login = dup_to_jstring(env, url);
++	server = dup_to_jstring(env, openconnect_get_dnsname(vpn));
++	if (!login || !server)
++		goto out;
++	result = (*env)->CallObjectMethod(env, ctx->jobj, method, login, server);
++	if ((*env)->ExceptionCheck(env) || !result || (*env)->GetArrayLength(env, result) != 3)
++		goto out;
++	for (i = 0; i < 3; i++) {
++		fields[i] = (*env)->GetObjectArrayElement(env, result, i);
++		if (!fields[i])
++			goto out;
++		headers[i+1] = (*env)->GetStringUTFChars(env, fields[i], NULL);
++		if (!headers[i+1] || !headers[i+1][0])
++			goto out;
++	}
++	if (!strcmp(headers[2], "token") || !strcmp(headers[2], "prelogin-cookie") || !strcmp(headers[2], "portal-userauthcookie"))
++		ret = openconnect_webview_load_changed(vpn, &response);
++out:
++	for (i = 0; i < 3; i++)
++		if (headers[i+1])
++			(*env)->ReleaseStringUTFChars(env, fields[i], headers[i+1]);
++	(*env)->PopLocalFrame(env, NULL);
++	return ret;
++}
++
+ static int process_auth_form_cb(void *privdata, struct oc_auth_form *form)
+ {
+ 	struct libctx *ctx = privdata;
+@@ -451,6 +495,12 @@
+ 	struct oc_form_opt *opt;
+ 	jint ret;
+ 
++	/* GP's SSO form contains no editable fields. */
++	if (!strcmp(openconnect_get_protocol(ctx->vpninfo), "gp"))
++		for (opt = form->opts; opt; opt = opt->next)
++			if (opt->type == OC_FORM_OPT_SSO_TOKEN)
++				return OC_FORM_RESULT_OK;
++
+ 	if ((*ctx->jenv)->PushLocalFrame(ctx->jenv, 256) < 0)
+ 		return -1;
+ 
+@@ -1399,6 +1449,8 @@
+ 	int ret;
+ 	SET_STRING_START()
+ 	ret = openconnect_set_protocol(ctx->vpninfo, arg);
++	if (!ret)
++		openconnect_set_webview_callback(ctx->vpninfo, !strcmp(arg, "gp") ? android_gp_login : NULL);
+ 	SET_STRING_END();
+ 	return ret;
+ }
+@@ -1641,3 +1693,113 @@
+ 
+ 	return ret;
+ }
++
++/* Only credentials returned by the portal and accepted by a gateway may
++ * leave this layer. Never export a SAML assertion or live tunnel cookie. */
++extern int gpst_android_auth(struct openconnect_info *, const char **, int, char **);
++
++JNIEXPORT jint JNICALL Java_net_openconnect_1vpn_android_core_GpSession_authenticate(
++	JNIEnv *env, jclass cls, jobject client, jobjectArray cached, jboolean direct, jobjectArray issued)
++{
++	struct libctx *ctx = getctx(env, client);
++	jstring refs[3] = { NULL };
++	const char *in[3] = { NULL };
++	char *out[3] = { NULL };
++	int i, ret = -EINVAL;
++
++	if (!ctx || strcmp(openconnect_get_protocol(ctx->vpninfo), "gp") ||
++	    !issued || (*env)->GetArrayLength(env, issued) != 3)
++		return ret;
++	if (cached) {
++		if ((*env)->GetArrayLength(env, cached) != 3)
++			return ret;
++		for (i = 0; i < 3; i++) {
++			refs[i] = (*env)->GetObjectArrayElement(env, cached, i);
++			if ((*env)->ExceptionCheck(env) || get_cstring(env, refs[i], &in[i]))
++				goto done;
++		}
++		if (!in[0] || (!in[1] && !in[2]))
++			goto done;
++	}
++	ret = gpst_android_auth(ctx->vpninfo, cached ? in : NULL, direct, out);
++	if (!ret) {
++		for (i = 0; i < 3; i++) {
++			jstring val = dup_to_jstring(env, out[i]);
++			if ((*env)->ExceptionCheck(env))
++				break;
++			(*env)->SetObjectArrayElement(env, issued, i, val);
++			if ((*env)->ExceptionCheck(env))
++				break;
++		}
++	}
++done:
++	for (i = 0; i < 3; i++) {
++		release_cstring(env, refs[i], in[i]);
++		free(out[i]);
++	}
++	return ret;
++}
++
++extern void gpst_android_set_retry_check(struct openconnect_info *, int (*)(void *));
++
++static int android_retry_allowed(void *privdata)
++{
++	struct libctx *ctx = privdata;
++	JNIEnv *env = ctx->jenv;
++	jmethodID mid;
++	int allowed = 0;
++
++	if ((*env)->PushLocalFrame(env, 4) < 0)
++		return 0;
++	mid = get_obj_mid(ctx, ctx->jobj, "onRetryAllowed", "()Z");
++	if (mid)
++		allowed = (*env)->CallBooleanMethod(env, ctx->jobj, mid);
++	(*env)->PopLocalFrame(env, NULL);
++	return allowed;
++}
++
++JNIEXPORT void JNICALL Java_net_openconnect_1vpn_android_core_GpSession_watchRetries(
++	JNIEnv *env, jclass cls, jobject client)
++{
++	struct libctx *ctx = getctx(env, client);
++	if (ctx)
++		gpst_android_set_retry_check(ctx->vpninfo, android_retry_allowed);
++}
++
++typedef int (*dns_cb)(void *, const unsigned char *, int, int, int);
++extern void android_set_dns_callback(struct openconnect_info *, dns_cb);
++
++static int android_dns(void *privdata, const unsigned char *data, int len, int offset, int incoming)
++{
++	struct libctx *ctx = privdata;
++	JNIEnv *env = ctx->jenv;
++	jmethodID mid;
++	jbyteArray packet = NULL;
++	int ok = 0;
++
++	if ((*env)->PushLocalFrame(env, 4) < 0)
++		return 0;
++	mid = get_obj_mid(ctx, ctx->jobj, "onDnsPacket", "([BIZ)I");
++	if (!mid)
++		goto done;
++	if (data) {
++		packet = (*env)->NewByteArray(env, len);
++		if (!packet)
++			goto done;
++		(*env)->SetByteArrayRegion(env, packet, 0, len, (const jbyte *)data);
++		if ((*env)->ExceptionCheck(env))
++			goto done;
++	}
++	ok = (*env)->CallIntMethod(env, ctx->jobj, mid, packet, offset, (jboolean)incoming);
++done:
++	(*env)->PopLocalFrame(env, NULL);
++	return ok;
++}
++
++JNIEXPORT void JNICALL Java_net_openconnect_1vpn_android_core_DestinationRules_watchDns(
++	JNIEnv *env, jclass cls, jobject client)
++{
++	struct libctx *ctx = getctx(env, client);
++	if (ctx)
++		android_set_dns_callback(ctx->vpninfo, android_dns);
++}
+--- a/auth-globalprotect.c
++++ b/auth-globalprotect.c
+@@ -23,6 +23,7 @@
+ #include <errno.h>
+ 
+ struct login_context {
++	int cached;
+ 	char *username;				/* Username that has already succeeded in some form */
+ 	char *alt_secret;			/* Alternative secret (DO NOT FREE) */
+ 	char *portal_userauthcookie;		/* portal-userauthcookie (from global-protect/getconfig.esp) */
+@@ -111,7 +112,7 @@
+ 				int len;
+ 				saml_path = openconnect_base64_decode(&len, s);
+ 				if (len < 0) {
+-					vpn_progress(vpninfo, PRG_ERR, "Could not decode SAML request as base64: %s\n", s);
++					vpn_progress(vpninfo, PRG_ERR, "Could not decode SAML request as base64\n");
+ 					free(s);
+ 					goto out;
+ 				}
+@@ -143,9 +144,7 @@
+ 				goto out;
+ 			}
+ 
+-			vpn_progress(vpninfo, PRG_INFO,
+-					_("SAML %s authentication is required via %s\n"),
+-					saml_method, saml_path);
++			vpn_progress(vpninfo, PRG_INFO, _("SAML authentication required.\n"));
+ 
+ 			/* Legacy flow (when not called by n-m-oc) */
+ 			if (!vpninfo->open_webview) {
+@@ -177,6 +176,11 @@
+ 		goto nomem;
+ 	if (asprintf(&opt->label, "%s: ", username_label ? : _("Username")) <= 0)
+ 		goto nomem;
++	if (saml_path) {
++		/* A second SSO transaction supplies its own confirmed account. */
++		free(ctx->username);
++		ctx->username = NULL;
++	}
+ 	if (!ctx->username)
+ 		opt->type = saml_path ? OC_FORM_OPT_SSO_USER : OC_FORM_OPT_TEXT;
+ 	else {
+@@ -519,13 +523,13 @@
+ 					     vpninfo->csd_ticket);
+ 			} else {
+ 				xmlnode_get_val(x, "portal-name", &portal);
+-				if (!xmlnode_get_val(x, "portal-userauthcookie", &ctx->portal_userauthcookie)) {
++				if (!xmlnode_get_trimmed_val(x, "portal-userauthcookie", &ctx->portal_userauthcookie)) {
+ 					if (!*ctx->portal_userauthcookie || !strcmp(ctx->portal_userauthcookie, "empty")) {
+ 						free(ctx->portal_userauthcookie);
+ 						ctx->portal_userauthcookie = NULL;
+ 					}
+ 				}
+-				if (!xmlnode_get_val(x, "portal-prelogonuserauthcookie", &ctx->portal_prelogonuserauthcookie)) {
++				if (!xmlnode_get_trimmed_val(x, "portal-prelogonuserauthcookie", &ctx->portal_prelogonuserauthcookie)) {
+ 					if (!*ctx->portal_prelogonuserauthcookie || !strcmp(ctx->portal_prelogonuserauthcookie, "empty")) {
+ 						free(ctx->portal_prelogonuserauthcookie);
+ 						ctx->portal_prelogonuserauthcookie = NULL;
+@@ -665,6 +669,12 @@
+ 	return result;
+ }
+ 
++static int cached_challenge(struct openconnect_info *vpninfo, char *prompt, char *input, void *data)
++{
++	/* Step-up authentication requires a fresh interactive flow. */
++	return -EACCES;
++}
++
+ /* Main login entry point
+  *
+  * portal: 0 for gateway login, 1 for portal login
+@@ -673,7 +683,7 @@
+  */
+ static int gpst_login(struct openconnect_info *vpninfo, int portal, struct login_context *ctx)
+ {
+-	int result, blind_retry = 0;
++	int result, blind_retry = 0, gateway_ticket = ctx->cached;
+ 	struct oc_text_buf *request_body = buf_alloc();
+ 	char *xml_buf = NULL, *orig_path;
+ 
+@@ -697,13 +707,26 @@
+ 		/* submit prelogin request to get form */
+ 		buf_truncate(request_body);
+ 		if (!vpninfo->no_external_auth)
+-			buf_append(request_body, "cas-support=yes");
+-		result = do_https_request(vpninfo, "POST", "application/x-www-form-urlencoded", request_body, &xml_buf, NULL, HTTP_REDIRECT);
++			buf_append(request_body, "cas-support=yes&default-browser=4");
++		if (vpninfo->mobile_device_uniqueid)
++			append_opt(request_body, "host-id", vpninfo->mobile_device_uniqueid);
++		result = do_https_request(vpninfo, "POST", "application/x-www-form-urlencoded", request_body, &xml_buf, NULL, gateway_ticket ? HTTP_REJECT_REDIRECT : HTTP_REDIRECT);
+ 		if (!keep_urlpath) {
+ 			free(vpninfo->urlpath);
+ 			vpninfo->urlpath = orig_path;
+ 		}
+ 
++		if (result >= 0 && gateway_ticket) {
++			/* Initialize the selected gateway session before presenting the
++			 * portal ticket. Do not launch the SAML request speculatively. */
++			result = gpst_xml_or_error(vpninfo, xml_buf, NULL, NULL, NULL);
++			if (result)
++				goto out;
++			gateway_ticket = 0;
++			blind_retry = 1;
++			vpn_progress(vpninfo, PRG_INFO, "Trying portal ticket at selected gateway.\n");
++			goto replay_form;
++		}
+ 		if (result >= 0)
+ 			result = gpst_xml_or_error(vpninfo, xml_buf, parse_prelogin_xml, NULL, ctx);
+ 		if (result)
+@@ -726,7 +749,7 @@
+ 
+ 	replay_form:
+ 		/* generate token code if specified */
+-		result = do_gen_tokencode(vpninfo, ctx->form);
++		result = ctx->cached ? 0 : do_gen_tokencode(vpninfo, ctx->form);
+ 		if (result) {
+ 			vpn_progress(vpninfo, PRG_ERR, _("Failed to generate OTP tokencode; disabling token\n"));
+ 			vpninfo->token_bypassed = 1;
+@@ -738,7 +761,14 @@
+ 		buf_append(request_body, "jnlpReady=jnlpReady&ok=Login&direct=yes&clientVer=4100&prot=https:&internal=no");
+ 		append_opt(request_body, "ipv6-support", vpninfo->disable_ipv6 ? "no" : "yes");
+ 		append_opt(request_body, "clientos", gpst_os_name(vpninfo));
+-		append_opt(request_body, "os-version", vpninfo->platname);
++		append_opt(request_body, "os-version", vpninfo->mobile_platform_version ?: vpninfo->platname);
++		if (vpninfo->mobile_device_uniqueid)
++			append_opt(request_body, "host-id", vpninfo->mobile_device_uniqueid);
++		append_opt(request_body, "host", vpninfo->hostname);
++		if (!portal) {
++			append_opt(request_body, "gw", vpninfo->hostname);
++			append_opt(request_body, "gateway-name", vpninfo->hostname);
++		}
+ 		append_opt(request_body, "server", vpninfo->hostname);
+ 		append_opt(request_body, "computer", vpninfo->localname);
+ 		if (ctx->portal_userauthcookie)
+@@ -750,18 +780,50 @@
+ 			append_opt(request_body, "preferred-ip", vpninfo->ip_info.addr);
+ 		if (vpninfo->ip_info.addr6)
+ 			append_opt(request_body, "preferred-ipv6", vpninfo->ip_info.addr);
+-		if (ctx->form->action)
++		if (ctx->form && ctx->form->action)
+ 			append_opt(request_body, "inputStr", ctx->form->action);
+-		append_form_opts(vpninfo, ctx->form, request_body);
++		/* GP tokens have their own form keys and are single use. */
++		if (ctx->cached) {
++			append_opt(request_body, "user", ctx->username);
++		} else if (ctx->form->opts && ctx->form->opts->next &&
++		    ctx->form->opts->next->type == OC_FORM_OPT_SSO_TOKEN) {
++			append_opt(request_body, "user", ctx->form->opts->_value);
++			if (!blind_retry)
++				append_opt(request_body, vpninfo->sso_token_cookie, ctx->form->opts->next->_value);
++		} else {
++			append_form_opts(vpninfo, ctx->form, request_body);
++		}
+ 		if ((result = buf_error(request_body)))
+ 			goto out;
+ 
+ 		orig_path = vpninfo->urlpath;
+ 		vpninfo->urlpath = strdup(portal ? "global-protect/getconfig.esp" : "ssl-vpn/login.esp");
+-		result = do_https_request(vpninfo, "POST", "application/x-www-form-urlencoded", request_body, &xml_buf, NULL, HTTP_NO_FLAGS);
++		result = do_https_request(vpninfo, "POST", "application/x-www-form-urlencoded", request_body, &xml_buf, NULL, HTTP_REJECT_REDIRECT);
+ 		free(vpninfo->urlpath);
+ 		vpninfo->urlpath = orig_path;
+ 
++		if (ctx->cached) {
++			/* Discovery must return its own gateway ticket. Do not forward
++			 * the original credential to a newly selected host by default. */
++			if (portal) {
++				free(ctx->portal_userauthcookie);
++				free(ctx->portal_prelogonuserauthcookie);
++				ctx->portal_userauthcookie = ctx->portal_prelogonuserauthcookie = NULL;
++			}
++			if (result >= 0)
++				result = gpst_xml_or_error(vpninfo, xml_buf,
++					portal ? parse_portal_xml : parse_login_xml, cached_challenge, ctx);
++			if (result || !portal)
++				goto out;
++			if (!ctx->portal_userauthcookie && !ctx->portal_prelogonuserauthcookie) {
++				result = -EACCES;
++				goto out;
++			}
++			portal = 0;
++			gateway_ticket = 1;
++			continue;
++		}
++
+ 		/* Result could be either a JavaScript challenge or XML */
+ 		if (result >= 0)
+ 			result = gpst_xml_or_error(vpninfo, xml_buf, portal ? parse_portal_xml : parse_login_xml,
+@@ -771,10 +833,21 @@
+ 			 * unless we just did a blind retry.
+ 			 */
+ 			nuke_opt_values(ctx->form->opts);
+-			if (!blind_retry)
++			if (!blind_retry) {
++				if (ctx->form->opts->next && ctx->form->opts->next->type == OC_FORM_OPT_SSO_TOKEN) {
++					vpn_progress(vpninfo, PRG_ERR, "SSO rejected. Start a new connection to sign in again.\n");
++					goto out;
++				}
+ 				goto got_form;
+-			else
+-				blind_retry = 0;
++			}
++			blind_retry = 0;
++			vpn_progress(vpninfo, PRG_INFO, "Gateway rejected portal credentials. Requesting fresh gateway login.\n");
++			free(ctx->portal_userauthcookie);
++			ctx->portal_userauthcookie = NULL;
++			free(ctx->portal_prelogonuserauthcookie);
++			ctx->portal_prelogonuserauthcookie = NULL;
++			free_auth_form(ctx->form);
++			ctx->form = NULL;
+ 		} else {
+ 			/* Save successful username */
+ 			if (!ctx->username)
+@@ -783,13 +856,16 @@
+ 				/* New form is already populated from the challenge */
+ 				goto got_form;
+ 			} else if (portal && result == 0) {
+-				/* Portal login succeeded; blindly retry same credentials on gateway if:
+-				 *      (a) we received a cookie that should allow automatic retry
+-				 *   OR (b) portal form was neither challenge auth nor alt-secret (SAML)
+-				 */
+ 				portal = 0;
+-				if (ctx->portal_userauthcookie || ctx->portal_prelogonuserauthcookie ||
+-				    (strcmp(ctx->form->auth_id, "_challenge") && !ctx->alt_secret)) {
++				if (ctx->form->opts->next && ctx->form->opts->next->type == OC_FORM_OPT_SSO_TOKEN) {
++					gateway_ticket = !!(ctx->portal_userauthcookie || ctx->portal_prelogonuserauthcookie);
++					if (!gateway_ticket) {
++						vpn_progress(vpninfo, PRG_INFO, "Portal issued no gateway ticket. Requesting gateway login.\n");
++						free_auth_form(ctx->form);
++						ctx->form = NULL;
++					}
++				} else if (ctx->portal_userauthcookie || ctx->portal_prelogonuserauthcookie ||
++					   (strcmp(ctx->form->auth_id, "_challenge") && !ctx->alt_secret)) {
+ 					blind_retry = 1;
+ 					goto replay_form;
+ 				}
+@@ -804,11 +880,35 @@
+ 	return result;
+ }
+ 
+-int gpst_obtain_cookie(struct openconnect_info *vpninfo)
++int gpst_android_auth(struct openconnect_info *vpninfo, const char **cached,
++		      int direct, char **issued)
+ {
+ 	struct login_context ctx = { .username=NULL, .alt_secret=NULL, .portal_userauthcookie=NULL, .portal_prelogonuserauthcookie=NULL, .form=NULL };
+ 	int result;
+ 
++	if (cached) {
++		ctx.cached = 1;
++		ctx.username = strdup(cached[0]);
++		if (cached[1]) ctx.portal_userauthcookie = strdup(cached[1]);
++		if (cached[2]) ctx.portal_prelogonuserauthcookie = strdup(cached[2]);
++		if (!ctx.username || (cached[1] && !ctx.portal_userauthcookie) ||
++		    (cached[2] && !ctx.portal_prelogonuserauthcookie)) {
++			result = -ENOMEM;
++			goto done;
++		}
++		result = gpst_login(vpninfo, !direct, &ctx);
++		goto done;
++	}
++
++#ifdef HAVE_LIBSTOKEN
++	/* Only the Android ticket entry point bypasses openconnect_obtain_cookie. */
++	if (issued && vpninfo->token_mode == OC_TOKEN_MODE_STOKEN) {
++		result = prepare_stoken(vpninfo);
++		if (result)
++			return result;
++	}
++#endif
++
+ 	/* An alternate password/secret field may be specified in the "URL path" (or --usergroup).
+         * Known possibilities are:
+ 	 *     /portal:portal-userauthcookie
+@@ -835,6 +935,14 @@
+ 				vpn_progress(vpninfo, PRG_ERR, _("Server is neither a GlobalProtect portal nor a gateway.\n"));
+ 		}
+ 	}
++done:
++	if (!result && issued && ctx.username &&
++	    (ctx.portal_userauthcookie || ctx.portal_prelogonuserauthcookie)) {
++		issued[0] = ctx.username;
++		issued[1] = ctx.portal_userauthcookie;
++		issued[2] = ctx.portal_prelogonuserauthcookie;
++		ctx.username = ctx.portal_userauthcookie = ctx.portal_prelogonuserauthcookie = NULL;
++	}
+ 	free(ctx.username);
+ 	free(ctx.alt_secret);
+ 	free(ctx.portal_userauthcookie);
+@@ -844,6 +952,11 @@
+ 	return result;
+ }
+ 
++int gpst_obtain_cookie(struct openconnect_info *vpninfo)
++{
++	return gpst_android_auth(vpninfo, NULL, 0, NULL);
++}
++
+ int gpst_bye(struct openconnect_info *vpninfo, const char *reason)
+ {
+ 	char *orig_path;
+--- a/gpst.c
++++ b/gpst.c
+@@ -755,7 +755,7 @@
+ 			goto out;
+ 		vpn_progress(vpninfo, PRG_ERR,
+ 		             _("Error fetching GET-tunnel HTTPS response.\n"));
+-		ret = -EINVAL;
++		ret = -EIO;
+ 		goto out;
+ 	}
+ 
+@@ -910,6 +910,78 @@
+ 	return result;
+ }
+ 
++/* Android apps cannot exec helpers from their writable data directory.
++ * Generate a minimal host report in memory, without exposing the session
++ * cookie to another process or asserting any device compliance state. */
++static void hip_element(struct oc_text_buf *out, const char *tag, const char *value)
++{
++	buf_append(out, "<%s>", tag);
++	if (value)
++		buf_append_xmlescaped(out, value);
++	buf_append(out, "</%s>", tag);
++}
++
++static int android_hip_report(struct openconnect_info *vpninfo)
++{
++	struct oc_text_buf *report = buf_alloc(), *fields = buf_alloc();
++	char *field, *cursor, *user = NULL, *domain = NULL;
++	char timestamp[32];
++	time_t now = time(NULL);
++	struct tm local;
++	int ret = -EINVAL;
++
++	if (!vpninfo->mobile_platform_version || !vpninfo->mobile_device_uniqueid ||
++	    !localtime_r(&now, &local) ||
++	    !strftime(timestamp, sizeof(timestamp), "%m/%d/%Y %H:%M:%S", &local))
++		goto out;
++
++	ret = filter_opts(fields, vpninfo->cookie, "user,domain", 1);
++	if (ret)
++		goto out;
++	cursor = fields->data;
++	while ((field = strsep(&cursor, "&"))) {
++		if (!strncmp(field, "user=", 5))
++			user = field + 5;
++		else if (!strncmp(field, "domain=", 7))
++			domain = field + 7;
++	}
++	if (!user || !*user) {
++		ret = -EINVAL;
++		goto out;
++	}
++	urldecode_inplace(user);
++	if (domain)
++		urldecode_inplace(domain);
++
++	buf_append(report, "<hip-report name=\"hip-report\">");
++	hip_element(report, "md5-sum", vpninfo->csd_token);
++	hip_element(report, "user-name", user);
++	hip_element(report, "domain", domain);
++	hip_element(report, "host-name", vpninfo->localname);
++	hip_element(report, "host-id", vpninfo->mobile_device_uniqueid);
++	hip_element(report, "ip-address", vpninfo->ip_info.addr);
++	hip_element(report, "ipv6-address", vpninfo->ip_info.addr6);
++	hip_element(report, "generate-time", timestamp);
++	buf_append(report, "<categories><entry name=\"host-info\"><os>Android ");
++	buf_append_xmlescaped(report, vpninfo->mobile_platform_version);
++	buf_append(report, "</os>");
++	hip_element(report, "domain", domain);
++	hip_element(report, "host-name", vpninfo->localname);
++	hip_element(report, "host-id", vpninfo->mobile_device_uniqueid);
++	buf_append(report, "</entry></categories></hip-report>");
++	ret = buf_error(report);
++	if (!ret)
++		ret = check_or_submit_hip_report(vpninfo, report->data);
++out:
++	buf_free(fields);
++	buf_free(report);
++	if (ret < 0)
++		vpn_progress(vpninfo, PRG_ERR, "Android HIP report failed (%d).\n", ret);
++	else
++		vpn_progress(vpninfo, PRG_INFO, "Android HIP report submitted.\n");
++	return ret;
++}
++
+ static int run_hip_script(struct openconnect_info *vpninfo)
+ {
+ #if !defined(_WIN32) && !defined(__native_client__)
+@@ -1063,7 +1135,10 @@
+ 	if (ret == -EAGAIN) {
+ 		vpn_progress(vpninfo, PRG_DEBUG,
+ 					 _("Gateway says HIP report submission is needed.\n"));
+-		ret = run_hip_script(vpninfo);
++		if (vpninfo->csd_wrapper && !strcmp(vpninfo->csd_wrapper, "builtin:android"))
++			ret = android_hip_report(vpninfo);
++		else
++			ret = run_hip_script(vpninfo);
+ 	} else if (ret == 0)
+ 		vpn_progress(vpninfo, PRG_DEBUG,
+ 					 _("Gateway says no HIP report submission is needed.\n"));
+@@ -1108,6 +1183,19 @@
+ 	return ret;
+ }
+ 
++static int retry_transport_error(struct openconnect_info *vpninfo, int ret)
++{
++	if (!vpninfo->android_retry_allowed)
++		return 0;
++	switch (ret) {
++	case -EIO: case -EPIPE: case -ETIMEDOUT: case -ECONNRESET:
++	case -ENETDOWN: case -ENETUNREACH: case -EHOSTUNREACH: case -ECONNREFUSED:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
+ int gpst_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+ {
+ 	int ret;
+@@ -1125,6 +1213,8 @@
+ 		vpn_progress(vpninfo, PRG_INFO,
+ 			     _("ESP tunnel connected; exiting HTTPS mainloop.\n"));
+ 		vpninfo->dtls_state = DTLS_ESTABLISHED;
++		if (vpninfo->android_retry_allowed && vpninfo->reconnected)
++			vpninfo->reconnected(vpninfo->cbdata);
+ 		/* Now that we are connected, let's ensure timeout is less than
+ 		 * or equal to DTLS DPD/keepalive else we might over sleep, eg
+ 		 * if timeout is set to DTLS attempt period from ESP mainloop,
+@@ -1154,9 +1244,13 @@
+ 		/* XX: gpst_connect does nothing if ESP is enabled and has secrets */
+ 		vpninfo->dtls_state = DTLS_NOSECRET;
+ 		if ((ret = gpst_connect(vpninfo))) {
++			if (vpninfo->android_retry_allowed && ret != -EPERM && ret != -EINTR)
++				goto do_reconnect;
+ 			vpninfo->quit_reason = "GPST connect failed";
+ 			return ret;
+ 		}
++		if (vpninfo->android_retry_allowed && vpninfo->reconnected)
++			vpninfo->reconnected(vpninfo->cbdata);
+ 		break;
+ 	case DTLS_NOSECRET:
+ 		/* HTTPS tunnel already started, or getconfig.esp did not provide any ESP keys */
+@@ -1166,7 +1260,7 @@
+ 	}
+ 
+ 	if (vpninfo->ssl_fd == -1)
+-		goto do_reconnect;
++		goto maintain_connection; /* Intentional pause/resume. */
+ 
+ 	while (readable) {
+ 		/* Some servers send us packets that are larger than
+@@ -1305,13 +1399,18 @@
+ 		 */
+ 		openconnect_close_https(vpninfo, 0);
+ 		ret = check_and_maybe_submit_hip_report(vpninfo);
++		if (retry_transport_error(vpninfo, ret))
++			goto do_reconnect;
+ 		if (ret) {
+ 			vpn_progress(vpninfo, PRG_ERR, _("HIP check or report failed\n"));
+ 			vpninfo->quit_reason = "HIP check or report failed";
+ 			return ret;
+ 		}
+ 		/* XX: no need to do_reconnect, since ESP doesn't need reconnection */
+-		if ((ret = gpst_connect(vpninfo)))
++		ret = gpst_connect(vpninfo);
++		if (retry_transport_error(vpninfo, ret))
++			goto do_reconnect;
++		if (ret)
+ 			vpninfo->quit_reason = "GPST connect failed";
+ 		return ret;
+ 	}
+@@ -1320,12 +1419,18 @@
+ 	case KA_REKEY:
+ 	do_rekey:
+ 		vpn_progress(vpninfo, PRG_INFO, _("GlobalProtect rekey due\n"));
+-		goto do_reconnect;
++		goto maintain_connection;
+ 	case KA_DPD_DEAD:
+ 	peer_dead:
+ 		vpn_progress(vpninfo, PRG_ERR,
+ 			     _("GPST Dead Peer Detection detected dead peer!\n"));
+ 	do_reconnect:
++		/* Android uses a negative timeout to disable even the first attempt. */
++		if (vpninfo->reconnect_timeout < 0) {
++			vpninfo->quit_reason = "GPST reconnect disabled";
++			return -ENETDOWN;
++		}
++	maintain_connection:
+ 		ret = ssl_reconnect(vpninfo);
+ 		if (ret) {
+ 			vpn_progress(vpninfo, PRG_ERR, _("Reconnect failed\n"));
+@@ -1387,7 +1492,8 @@
+ 		if (!strcasecmp(hname, "saml-username")) {
+ 			free(vpninfo->sso_username);
+ 			vpninfo->sso_username = strdup(hval);
+-		} else if (!strcasecmp(hname, "prelogin-cookie") ||
++		} else if (!strcasecmp(hname, "token") ||
++			   !strcasecmp(hname, "prelogin-cookie") ||
+ 			   !strcasecmp(hname, "portal-userauthcookie")) {
+ 			free(vpninfo->sso_token_cookie);
+ 			free(vpninfo->sso_cookie_value);
+@@ -1601,3 +1707,8 @@
+ 	}
+ }
+ #endif /* HAVE_ESP */
++
++void gpst_android_set_retry_check(struct openconnect_info *vpninfo, int (*check)(void *))
++{
++	vpninfo->android_retry_allowed = check;
++}
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -315,6 +315,7 @@
+ #define HTTP_REDIRECT		1
+ #define HTTP_REDIRECT_TO_GET	2
+ #define HTTP_BODY_ON_ERROR	4
++#define HTTP_REJECT_REDIRECT	8
+ 
+ #define REDIR_TYPE_NONE		0
+ #define REDIR_TYPE_NEWHOST	1
+@@ -643,6 +644,9 @@
+ 
+ 	int disable_ipv6;
+ 	int reconnect_timeout;
++	int (*android_retry_allowed)(void *);
++	int (*android_dns)(void *, const unsigned char *, int, int, int);
++	time_t android_dns_next;
+ 	int reconnect_interval;
+ 	int dtls_attempt_period;
+ 	int udp_probes_sent;
+--- a/http.c
++++ b/http.c
+@@ -963,6 +963,13 @@
+ 		goto redirected;
+ 	}
+ 	if (result != 200 && vpninfo->redirect_url) {
++		/* Reject before handle_redirect can change the credential destination. */
++		if (flags & HTTP_REJECT_REDIRECT) {
++			free(vpninfo->redirect_url);
++			vpninfo->redirect_url = NULL;
++			result = -ELOOP;
++			goto out;
++		}
+ 		result = handle_redirect(vpninfo);
+ 		if (result == 0) {
+ 			if (!(flags & (HTTP_REDIRECT | HTTP_REDIRECT_TO_GET)))
+--- a/ssl.c
++++ b/ssl.c
+@@ -1212,6 +1212,8 @@
+ 	while (1) {
+ 		if (tun_up)
+ 			script_config_tun(vpninfo, "attempt-reconnect");
++		if (vpninfo->android_retry_allowed && !vpninfo->android_retry_allowed(vpninfo->cbdata))
++			return -ETIMEDOUT;
+ 		ret = vpninfo->proto->tcp_connect(vpninfo);
+ 		if (!ret)
+ 			break;
+@@ -1239,7 +1241,9 @@
+ 
+ 	if (tun_up) {
+ 		script_config_tun(vpninfo, "reconnect");
+-		if (vpninfo->reconnected)
++		/* GP may have received fresh ESP keys but still be probing. */
++		if (vpninfo->reconnected && (!vpninfo->android_retry_allowed ||
++		    vpninfo->dtls_state == DTLS_DISABLED || vpninfo->dtls_state == DTLS_NOSECRET))
+ 			vpninfo->reconnected(vpninfo->cbdata);
+ 	}
+ 
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -28,6 +28,7 @@
+ 
+ #include <errno.h>
+ #include <limits.h>
++#include <time.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -45,6 +46,37 @@
+ 	return 0;
+ }
+ 
++void android_set_dns_callback(struct openconnect_info *vpninfo,
++			      int (*cb)(void *, const unsigned char *, int, int, int))
++{
++	vpninfo->android_dns = cb;
++}
++
++/* Only unfragmented UDP DNS crosses JNI. Apply routes on this same VPN
++ * thread before delivering an answer to Android's resolver. */
++static int inspect_dns(struct openconnect_info *vpninfo, struct pkt *pkt, int incoming)
++{
++	const unsigned char *p = pkt->data;
++	int off;
++
++	if (pkt->len < 20)
++		return 1;
++	if ((p[0] >> 4) == 4) {
++		off = (p[0] & 15) * 4;
++		if (off < 20 || p[9] != 17 || (load_be16(p + 6) & 0x3fff) ||
++		    load_be16(p + 2) != pkt->len)
++			return 1;
++	} else if ((p[0] >> 4) == 6 && p[6] == 17 && load_be16(p + 4) + 40 == pkt->len) {
++		off = 40;
++	} else {
++		return 1;
++	}
++	if (pkt->len < off + 20 || load_be16(p + off + (incoming ? 0 : 2)) != 53 ||
++	    load_be16(p + off + 4) != pkt->len - off)
++		return 1;
++	return vpninfo->android_dns(vpninfo->cbdata, p, pkt->len, off, incoming);
++}
++
+ /* This is here because it's generic and hence can't live in either of the
+    tun*.c files for specific platforms */
+ int tun_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable, int did_work)
+@@ -52,6 +84,19 @@
+ 	struct pkt *this;
+ 	int work_done = 0;
+ 
++	if (vpninfo->android_dns) {
++		struct timespec now;
++		clock_gettime(CLOCK_BOOTTIME, &now);
++		if (now.tv_sec >= vpninfo->android_dns_next) {
++			vpninfo->android_dns_next = now.tv_sec + 15;
++			if (!vpninfo->android_dns(vpninfo->cbdata, NULL, 0, 0, 0))
++				goto route_error;
++		}
++		int remaining = (vpninfo->android_dns_next - now.tv_sec) * 1000 - now.tv_nsec / 1000000;
++		if (*timeout > remaining)
++			*timeout = remaining;
++	}
++
+ 	if (readable && read_fd_monitored(vpninfo, tun)) {
+ 		struct pkt *out_pkt = vpninfo->tun_pkt;
+ 		while (1) {
+@@ -69,6 +114,10 @@
+ 			if (os_read_tun(vpninfo, out_pkt))
+ 				break;
+ 
++			if (vpninfo->android_dns && !inspect_dns(vpninfo, out_pkt, 0)) {
++				vpninfo->tun_pkt = out_pkt;
++				goto route_error;
++			}
+ 			vpninfo->stats.tx_pkts++;
+ 			vpninfo->stats.tx_bytes += out_pkt->len;
+ 			work_done = 1;
+@@ -90,6 +139,16 @@
+ 
+ 		unmonitor_write_fd(vpninfo, tun);
+ 
++		if (vpninfo->android_dns) {
++			/* 1 delivers the packet, 2 drops just this reply, 0 stops the VPN. */
++			int action = inspect_dns(vpninfo, this, 1);
++			if (action != 1) {
++				free_pkt(vpninfo, this);
++				if (action == 2)
++					continue;
++				goto route_error;
++			}
++		}
+ 		if (os_write_tun(vpninfo, this)) {
+ 			requeue_packet(&vpninfo->incoming_queue, this);
+ 			break;
+@@ -102,6 +161,10 @@
+ 	}
+ 	/* Work is not done if we just got rid of packets off the queue */
+ 	return work_done;
++
++route_error:
++	vpninfo->quit_reason = "Failed to update Android VPN routes";
++	return -EIO;
+ }
+ 
+ static int setup_tun_device(struct openconnect_info *vpninfo)
+--- a/esp.c
++++ b/esp.c
+@@ -287,6 +287,12 @@
+ 
+ 	if (vpninfo->dtls_need_reconnect) {
+ 	need_reconnect:
++		if (vpninfo->proto->tcp_mainloop == gpst_mainloop &&
++		    (vpninfo->reconnect_timeout < 0 ||
++		     (vpninfo->android_retry_allowed && !vpninfo->android_retry_allowed(vpninfo->cbdata)))) {
++			vpninfo->quit_reason = "ESP reconnect disabled or expired";
++			return -ENETDOWN;
++		}
+ 		if (vpninfo->proto->udp_close)
+ 			vpninfo->proto->udp_close(vpninfo);
+ 	}

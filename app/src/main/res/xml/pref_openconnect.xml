@@ -21,10 +21,33 @@
             android:dialogMessage="@string/add_profile_hostname_prompt"
             android:inputType="textUri"
             android:defaultValue="" />
+        <Preference android:key="app_routing" android:title="@string/app_routing" />
         <net.openconnect_vpn.android.ShowTextPreference
             android:key="ca_certificate"
             android:title="@string/ca_certificate"
             android:defaultValue="" />
+    </PreferenceCategory>
+    <PreferenceCategory android:title="@string/destination_title">
+        <CheckBoxPreference android:key="destination_enabled" android:title="@string/destination_enable"
+            android:summary="@string/destination_hint" android:defaultValue="false" />
+        <EditTextPreference android:key="destination_domains" android:title="@string/destination_domains"
+            android:dialogMessage="@string/destination_domains_hint" android:dependency="destination_enabled"
+            android:inputType="textUri|textMultiLine" android:defaultValue="" />
+        <EditTextPreference android:key="destination_networks" android:title="@string/destination_networks"
+            android:dialogMessage="@string/destination_networks_hint" android:dependency="destination_enabled"
+            android:inputType="textUri|textMultiLine" android:defaultValue="" />
+    </PreferenceCategory>
+    <PreferenceCategory android:key="gp_session" android:title="@string/gp_session">
+        <CheckBoxPreference android:key="gp_remember_auth" android:title="@string/gp_remember"
+            android:summary="@string/gp_remember_hint" android:defaultValue="true" />
+        <ListPreference android:key="gp_cache_hours" android:title="@string/gp_duration"
+            android:entries="@array/gp_hours" android:entryValues="@array/gp_hour_values"
+            android:defaultValue="12" android:dependency="gp_remember_auth" />
+        <CheckBoxPreference android:key="gp_last_gateway" android:title="@string/gp_gateway"
+            android:defaultValue="true" android:dependency="gp_remember_auth" />
+        <CheckBoxPreference android:key="gp_auto_reconnect" android:title="@string/gp_auto"
+            android:summary="@string/gp_auto_hint" android:defaultValue="true" />
+        <Preference android:key="gp_clear" android:title="@string/gp_clear" />
     </PreferenceCategory>
     <PreferenceCategory
         android:title="@string/authentication"

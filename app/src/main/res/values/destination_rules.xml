@@ -1,0 +1,13 @@
+<resources>
+    <string name="destination_title">Destination rules</string>
+    <string name="destination_enable">Route selected destinations</string>
+    <string name="destination_hint">Overrides split tunnel settings. VPN DNS, 10.0.0.0/8, advertised private subnets and your rules use the VPN. Other IPv4 traffic goes directly. IPv6 stays blocked on IPv4-only VPNs. Reconnect to apply.</string>
+    <string name="destination_domains">VPN domains</string>
+    <string name="destination_domains_hint">Separate names with commas. Use example.org, *.example.org for both the domain and its subdomains. Only visible UDP replies from VPN DNS update routes. Encrypted DNS can bypass matching. Shared IPs affect other sites too.</string>
+    <string name="destination_networks">Additional VPN IPs and subnets</string>
+    <string name="destination_networks_hint">Enter IPs or network prefixes, separated by commas. For example, 192.0.2.5, 198.51.100.0/24. Use IPv6 only with an IPv6 VPN.</string>
+    <string name="destination_invalid">Check the domain, wildcard, IP or network prefix. Use commas between rules.</string>
+    <string name="destination_error">Check destination rules. This mode requires Android 13 or later, VPN IPv4 and VPN DNS. IPv6 rules need VPN IPv6.</string>
+    <string name="destination_limit">VPN route limit reached. New matching DNS replies are blocked until routes expire.</string>
+    <string name="destination_failed">The VPN stopped because Android could not update its routes.</string>
+</resources>

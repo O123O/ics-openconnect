@@ -38,6 +38,8 @@ public interface OpenVPNManagement {
 
 	void pause();
 
+	void networkLost();
+
 	void resume();
 
 	boolean stopVPN();
