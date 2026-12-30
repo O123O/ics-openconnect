@@ -3,6 +3,12 @@
     <string name="destination_enable">仅代理选定的目标</string>
     <string name="destination_hint">覆盖分流设置。VPN DNS、10.0.0.0/8、网关下发的私有子网和匹配规则的目标通过 VPN，其余 IPv4 流量直连。仅支持 IPv4 的 VPN 会阻止 IPv6。重新连接后生效。</string>
     <string name="destination_split_dns">DNS 分流</string>
+    <string name="destination_wifi_mdns">通过 Wi-Fi mDNS 解析 .local</string>
+    <string name="destination_wifi_mdns_hint">在可信 Wi-Fi 上访问 printer.local 等设备时，<b>建议开启</b>。同一网络上的设备可以看到这些查询。VPN 域名规则优先。重新连接后生效。</string>
+    <string name="destination_wifi_mdns_permission">请在 Android 应用权限中允许访问本地网络，以使用 Wi-Fi mDNS。</string>
+    <string name="destination_local_hosts">固定 .local 地址</string>
+    <string name="destination_local_hosts_hint">可选。Wi-Fi 发现不稳定且设备 IP 固定时可填写。仅在匹配的 Wi-Fi 子网生效。重新连接后生效。</string>
+    <string name="destination_local_hosts_format">每行填写一个域名和私有 IPv4 地址，例如 printer.local=192.168.1.50。请仅在可信网络上使用。</string>
     <string name="destination_split_dns_hint">如果“VPN 域名”已涵盖所有内部域名，<b>建议开启</b>。匹配域名的 UDP 查询使用 VPN DNS，其余使用手机网络的 DNS。关闭时全部使用 VPN DNS。重新连接后生效。</string>
     <string name="destination_virtual_dns">虚拟 DNS</string>
     <string name="destination_virtual_dns_hint"><b>建议开启。</b>为 Android 提供本地 DNS 地址，按 DNS 分流规则处理发往 8.8.8.8 的 UDP 备用查询。TCP DNS 和发往该 IP 的其他流量通过 VPN。重新连接后生效。</string>

@@ -10,8 +10,8 @@ android {
         minSdk 23
         targetSdk 37
 
-        versionCode 1127
-        versionName "1.12.7-gp-saml"
+        versionCode 1129
+        versionName "1.12.9-gp-saml"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
     if (file("release.properties").exists()) {
@@ -61,6 +61,7 @@ android {
 }
 
 dependencies {
+    compileOnly 'androidx.annotation:annotation:1.11.0'
     implementation fileTree(dir: 'libs', include: ['*.jar'])
     implementation 'dnsjava:dnsjava:3.6.4'
     testImplementation 'junit:junit:4.13.2'

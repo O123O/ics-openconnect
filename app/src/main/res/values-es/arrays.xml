@@ -31,5 +31,6 @@
     <item>Conectando</item>
     <item>Conectado</item>
     <item>Desconectado</item>
+    <item>Reconectando…</item>
   </string-array>
 </resources>

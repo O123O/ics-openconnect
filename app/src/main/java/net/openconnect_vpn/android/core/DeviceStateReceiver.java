@@ -29,8 +29,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.NetworkInfo;
 import android.net.NetworkInfo.State;
+import android.os.Handler;
 import android.util.Log;
 
 public class DeviceStateReceiver extends BroadcastReceiver {
@@ -50,6 +54,8 @@ public class DeviceStateReceiver extends BroadcastReceiver {
     private boolean mNetworkOff;
     private Runnable networkChange;
     private int mNetworkType = -1;
+    private ConnectivityManager.NetworkCallback callback;
+    private Network uplink;
     private boolean mKeepaliveActive;
     private boolean mPaused;
 
@@ -90,14 +96,57 @@ public class DeviceStateReceiver extends BroadcastReceiver {
     	if (PREF_CHANGED.equals(s)) {
     		mManagement.prefChanged();
     		readPrefs();
-            networkStateChange(context);
+            if (callback == null) networkStateChange(context);
     	} else if (ConnectivityManager.CONNECTIVITY_ACTION.equals(s)) {
-            networkStateChange(context);
+            if (callback == null) networkStateChange(context);
         } else if (Intent.ACTION_SCREEN_OFF.equals(s)) {
         	mScreenOff = true;
         } else if (Intent.ACTION_SCREEN_ON.equals(s)) {
         	mScreenOff = false;
         }
+        updatePauseState();
+    }
+
+    // A VPN can remain Android's default network across a handoff. Watch
+    // the underlying network identity, including Wi-Fi to Wi-Fi transitions.
+    @androidx.annotation.RequiresApi(31)
+    void watchUplink(ConnectivityManager manager, Handler handler) {
+        callback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                if (this == callback) available(network);
+            }
+
+            @Override public void onLost(Network network) {
+                if (this == callback) lost(network);
+            }
+        };
+        manager.registerBestMatchingNetworkCallback(new NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build(), callback, handler);
+    }
+
+    void stopWatching(ConnectivityManager manager) {
+        if (callback != null) {
+            ConnectivityManager.NetworkCallback previous = callback;
+            callback = null;
+            manager.unregisterNetworkCallback(previous);
+        }
+    }
+
+    void available(Network network) {
+        if (network.equals(uplink) && networkAvailable()) return;
+        boolean recovered = !networkAvailable();
+        if (uplink != null && automatic && (recovered || mNetchangeReconnect))
+            mManagement.reconnect(network);
+        uplink = network;
+        setNetworkAvailable(true);
+        updatePauseState();
+    }
+
+    void lost(Network network) {
+        if (!network.equals(uplink) || !networkAvailable()) return;
+        setNetworkAvailable(false);
         updatePauseState();
     }
 
@@ -113,7 +162,7 @@ public class DeviceStateReceiver extends BroadcastReceiver {
             if (mNetworkType != -1 && mNetworkType != networkType &&
                     automatic && !mPaused && mNetchangeReconnect) {
                 Log.i(TAG, "reconnecting due to network type change");
-                mManagement.reconnect();
+                mManagement.reconnect(null);
             }
             mNetworkType = networkType;
             setNetworkAvailable(true);

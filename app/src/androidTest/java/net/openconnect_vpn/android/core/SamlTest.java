@@ -118,6 +118,7 @@ public class SamlTest {
         final String field;
         String request;
         int logins, retries;
+        public boolean onRefreshPeer() { return false; }
         public boolean onRetryAllowed() { retries++; return false; }
         StringBuilder messages = new StringBuilder();
         Client(String field) { this.field = field; }

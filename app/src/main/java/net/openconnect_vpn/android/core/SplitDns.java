@@ -3,6 +3,7 @@ package net.openconnect_vpn.android.core;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.DnsResolver;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
@@ -16,20 +17,25 @@ import android.system.Os;
 
 import org.xbill.DNS.Flags;
 import org.xbill.DNS.Message;
+import org.xbill.DNS.Name;
 import org.xbill.DNS.Rcode;
 import org.xbill.DNS.Section;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
 
 /** Resolve unmatched UDP questions on an explicit non-VPN network, off the TUN loop. */
+@androidx.annotation.RequiresApi(33)
 final class SplitDns implements AutoCloseable {
     private final ConnectivityManager manager;
     private final HandlerThread worker = new HandlerThread("Phone DNS");
     private final Handler handler;
+    private final WifiMdns mdns;
     private final Semaphore slots = new Semaphore(128);
     private final Set<CancellationSignal> active = new HashSet<>();
     private Network uplink;
@@ -38,20 +44,36 @@ final class SplitDns implements AutoCloseable {
     private int mtu;
 
     private final ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
-        @Override public void onAvailable(Network network) { uplink = network; generation++; }
+        @Override public void onAvailable(Network network) {
+            uplink = network;
+            generation++;
+            if (mdns != null) mdns.networkChanged();
+        }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            if (mdns != null && network.equals(uplink)) mdns.capabilitiesChanged(caps);
+        }
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) {
+            if (mdns != null && network.equals(uplink)) mdns.linksChanged(links);
+        }
         @Override public void onLost(Network network) {
             if (network.equals(uplink)) {
                 uplink = null;
                 generation++;
+                if (mdns != null) mdns.networkChanged();
             }
         }
     };
 
     SplitDns(Context context) {
+        this(context, null);
+    }
+
+    SplitDns(Context context, Map<Name, InetAddress> localHosts) {
         manager = context.getSystemService(ConnectivityManager.class);
         worker.start();
-        handler = new Handler(worker.getLooper());
         try {
+            handler = new Handler(worker.getLooper());
+            mdns = localHosts == null ? null : new WifiMdns(context, handler, localHosts);
             manager.registerBestMatchingNetworkCallback(new NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -72,6 +94,7 @@ final class SplitDns implements AutoCloseable {
         tunnel = null;
         manager.unregisterNetworkCallback(callback);
         handler.post(() -> {
+            if (mdns != null) mdns.close();
             for (CancellationSignal signal : active) signal.cancel();
             active.clear();
             worker.quit();
@@ -79,7 +102,8 @@ final class SplitDns implements AutoCloseable {
     }
 
     boolean resolve(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long now) {
-        long event = history.begin(now, 0, question.getQuestion().getType());
+        boolean local = mdns != null && WifiMdns.local(question.getQuestion().getName());
+        long event = history.begin(now, local ? DnsHistory.MDNS : 0, question.getQuestion().getType());
         // Backpressure drops the datagram. Never fall back to the corporate resolver.
         if (!slots.tryAcquire()) {
             history.finish(event, now, DnsHistory.DROPPED);
@@ -87,8 +111,8 @@ final class SplitDns implements AutoCloseable {
         }
         if (!handler.post(() -> {
             // The initial network callback may still be in flight at tunnel startup.
-            if (uplink == null) handler.postDelayed(() -> start(packet, udp, question, wire, history, event), 250);
-            else start(packet, udp, question, wire, history, event);
+            if (uplink == null) handler.postDelayed(() -> start(packet, udp, question, wire, history, event, local), 250);
+            else start(packet, udp, question, wire, history, event, local);
         })) {
             slots.release();
             history.finish(event, now, DnsHistory.DROPPED);
@@ -97,7 +121,8 @@ final class SplitDns implements AutoCloseable {
         return true;
     }
 
-    private void start(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long event) {
+    private void start(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history,
+                       long event, boolean local) {
         long started = generation;
         CancellationSignal signal = new CancellationSignal();
         active.add(signal);
@@ -124,7 +149,8 @@ final class SplitDns implements AutoCloseable {
         }
         handler.postDelayed(lookup, 5000);
         try {
-            DnsResolver.getInstance().rawQuery(uplink, wire, DnsResolver.FLAG_EMPTY,
+            if (local) mdns.resolve(uplink, question, lookup::finish);
+            else DnsResolver.getInstance().rawQuery(uplink, wire, DnsResolver.FLAG_EMPTY,
                     handler::post, signal, lookup);
         } catch (RuntimeException unavailable) {
             lookup.finish(null);

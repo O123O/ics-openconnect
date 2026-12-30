@@ -26,5 +26,6 @@
         <item>Подключение</item>
         <item>Подключено</item>
         <item>Отключено</item>
+        <item>Повторное подключение…</item>
     </string-array>
 </resources>

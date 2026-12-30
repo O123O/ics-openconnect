@@ -124,6 +124,27 @@ public class AppRoutingTest {
             list.scroll(androidx.test.uiautomator.Direction.DOWN, 0.35f);
             assertFalse(profile.mPrefs.getBoolean(DestinationRules.VIRTUAL_DNS, true));
             device.wait(Until.findObject(By.text("Virtual DNS")), 4000).click();
+            list.scroll(androidx.test.uiautomator.Direction.DOWN, 0.35f);
+            assertFalse(profile.mPrefs.getBoolean(DestinationRules.WIFI_MDNS, true));
+            item("Wi-Fi mDNS for .local");
+            if ("true".equals(InstrumentationRegistry.getArguments().getString("mdnsPrompt"))) {
+                item("Wi-Fi mDNS for .local").click();
+                device.wait(Until.findObject(By.res("com.android.permissioncontroller",
+                        "permission_deny_button")), 4000).click();
+                device.waitForIdle();
+                assertFalse(profile.mPrefs.getBoolean(DestinationRules.WIFI_MDNS, true));
+                item("Wi-Fi mDNS for .local").click();
+                device.wait(Until.findObject(By.res("com.android.permissioncontroller",
+                        "permission_allow_button")), 4000).click();
+                device.waitForIdle();
+                assertTrue(profile.mPrefs.getBoolean(DestinationRules.WIFI_MDNS, false));
+                item("Fixed .local addresses").click();
+                String entry = "printer.local=192.168.1.50";
+                device.wait(Until.findObject(By.clazz("android.widget.EditText")), 3000).setText(entry);
+                device.findObject(By.res("android", "button1")).click();
+                assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")), 4000));
+                assertEquals(entry, profile.mPrefs.getString(DestinationRules.LOCAL_HOSTS, ""));
+            }
             assertFalse(profile.mPrefs.getBoolean(DestinationRules.EXCLUSIONS, true));
             item("Respect gateway domain exclusions").click();
             item("VPN domains").click();

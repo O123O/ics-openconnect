@@ -9,6 +9,12 @@ import java.net.*;
 import java.util.concurrent.*;
 import org.infradead.libopenconnect.LibOpenConnect;
 import org.junit.Test;
+import org.xbill.DNS.ARecord;
+import org.xbill.DNS.DClass;
+import org.xbill.DNS.Flags;
+import org.xbill.DNS.Message;
+import org.xbill.DNS.Section;
+import org.xbill.DNS.Type;
 import static org.junit.Assert.*;
 import static net.openconnect_vpn.android.core.DestinationRulesTest.*;
 
@@ -22,6 +28,13 @@ public class TunnelTest {
     private SplitDns split;
     private boolean splitEnabled;
     private final boolean virtual = "true".equals(InstrumentationRegistry.getArguments().getString("virtualDns"));
+    private final boolean mdns = "true".equals(InstrumentationRegistry.getArguments().getString("mdns"));
+    private final boolean handoff = "true".equals(InstrumentationRegistry.getArguments().getString("handoff"));
+    private final boolean stall = "true".equals(InstrumentationRegistry.getArguments().getString("stall"));
+    private CountDownLatch retry = new CountDownLatch(1);
+    private final CountDownLatch restored = new CountDownLatch(1);
+    private int refreshes;
+    private volatile long cancelledAt;
     private final String resolver = virtual ? "198.18.0.2" : DNS;
 
     private final class Client extends LibOpenConnect {
@@ -49,6 +62,9 @@ public class TunnelTest {
         }
         public int onProcessAuthForm(AuthForm form) { return 1; }
         public void onProgress(int level, String text) {}
+        public boolean onRefreshPeer() { refreshes++; return true; }
+        public boolean onRetryAllowed() { retry.countDown(); return true; }
+        public void onReconnected() { restored.countDown(); }
     }
 
     private android.net.Network vpnNetwork() {
@@ -145,6 +161,150 @@ public class TunnelTest {
         }
     }
 
+    private android.net.Network wifiNetwork() {
+        android.net.ConnectivityManager cm = ctx.getSystemService(android.net.ConnectivityManager.class);
+        return java.util.Arrays.stream(cm.getAllNetworks()).filter(net -> {
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
+        }).findFirst().get();
+    }
+
+    // Provide our own responder on the emulator's Wi-Fi interface and
+    // drop the initial request to exercise retry and legacy unicast.
+    private void multicastLookup() throws Exception {
+        android.net.ConnectivityManager cm = ctx.getSystemService(android.net.ConnectivityManager.class);
+        android.net.Network wifi = wifiNetwork();
+        NetworkInterface nic = NetworkInterface.getByName(cm.getLinkProperties(wifi).getInterfaceName());
+        try (MulticastSocket peer = new MulticastSocket(5353); DatagramSocket client = new DatagramSocket()) {
+            wifi.bindSocket(peer);
+            peer.joinGroup(new InetSocketAddress("224.0.0.251", 5353), nic);
+            peer.setSoTimeout(3000);
+            connectDns(client, InetAddress.getByName(virtual ? "8.8.8.8" : resolver));
+            byte[] query = dns("test-device.local", false, Type.A);
+            client.send(new DatagramPacket(query, query.length));
+            Message original = new Message(query);
+            long first = 0, deadline = SystemClock.elapsedRealtime() + 3000;
+            while (true) {
+                assertTrue(SystemClock.elapsedRealtime() < deadline);
+                DatagramPacket request = new DatagramPacket(new byte[2048], 2048);
+                peer.receive(request);
+                Message packet = new Message(java.util.Arrays.copyOf(request.getData(), request.getLength()));
+                if (!original.getQuestion().equals(packet.getQuestion())) continue;
+                assertNotEquals(5353, request.getPort());
+                if (first == 0) first = SystemClock.elapsedRealtime();
+                // The emulator may immediately reflect multicast back to us.
+                if (SystemClock.elapsedRealtime() - first < 300) continue;
+                packet.getHeader().setFlag(Flags.QR);
+                packet.addRecord(new ARecord(packet.getQuestion().getName(), DClass.IN, 120,
+                        InetAddress.getByName("10.0.2.52")), Section.ANSWER);
+                byte[] reply = packet.toWire();
+                peer.send(new DatagramPacket(reply, reply.length, request.getSocketAddress()));
+                break;
+            }
+            DatagramPacket answer = new DatagramPacket(new byte[2048], 2048);
+            client.receive(answer);
+            Message result = new Message(java.util.Arrays.copyOf(answer.getData(), answer.getLength()));
+            assertEquals(1234, result.getHeader().getID());
+            assertTrue(result.getHeader().getFlag(Flags.RD));
+            assertEquals(0, result.getRcode());
+            assertEquals("10.0.2.52", result.getSection(Section.ANSWER).get(0).rdataToString());
+            assertEquals(10, result.getSection(Section.ANSWER).get(0).getTTL());
+
+            // Saturate all four multicast workers with unanswered requests.
+            // An exact entry must still answer without waiting for a free slot.
+            try (DatagramSocket busy = new DatagramSocket(); DatagramSocket fixed = new DatagramSocket()) {
+                connectDns(busy, InetAddress.getByName(resolver));
+                connectDns(fixed, InetAddress.getByName(resolver));
+                for (int i = 0; i < 4; i++) {
+                    byte[] wire = dns("missing-" + i + ".local", false, Type.A);
+                    busy.send(new DatagramPacket(wire, wire.length));
+                }
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                deadline = SystemClock.elapsedRealtime() + 1500;
+                while (seen.size() < 4) {
+                    assertTrue(SystemClock.elapsedRealtime() < deadline);
+                    DatagramPacket request = new DatagramPacket(new byte[2048], 2048);
+                    peer.receive(request);
+                    Message packet = new Message(java.util.Arrays.copyOf(request.getData(), request.getLength()));
+                    if (packet.getQuestion() == null) continue;
+                    String name = packet.getQuestion().getName().toString();
+                    if (name.startsWith("missing-")) seen.add(name);
+                }
+                byte[] wire = dns("office-printer.local", false, Type.A);
+                fixed.send(new DatagramPacket(wire, wire.length));
+                fixed.setSoTimeout(500);
+                answer.setLength(answer.getData().length);
+                fixed.receive(answer);
+                result = new Message(java.util.Arrays.copyOf(answer.getData(), answer.getLength()));
+                assertEquals(0, result.getRcode());
+                assertEquals("10.0.2.51", result.getSection(Section.ANSWER).get(0).rdataToString());
+            }
+        }
+    }
+
+    private void changeGateway(Client client) throws Exception {
+        GpSession.watchRetries(client);
+        // The active app network is already the VPN. Gateway DNS must bypass it.
+        assertFalse(GpHandoff.resolve(wifiNetwork(), "example.com").isEmpty());
+        client.pause();
+        assertEquals(0, client.mainloop(30, 10));
+        String hostname = client.getDNSName();
+        int port = client.getPort();
+        // Simulate a cached address from an IPv6-only carrier. The test
+        // gateway exists only on the emulator's IPv4 ADB reverse socket.
+        assertEquals(0, GpSession.updatePeer(client, InetAddress.getByName("2001:db8::123").getAddress()));
+        assertEquals("[2001:db8::123]", client.getHostname());
+        assertEquals(hostname, client.getDNSName());
+        checkDuringRecovery(client);
+        assertEquals(1, refreshes);
+        assertEquals(0, GpSession.updatePeer(client, InetAddress.getByName("127.0.0.1").getAddress()));
+        assertEquals("127.0.0.1", client.getHostname());
+        assertEquals(hostname, client.getDNSName());
+        assertEquals(port, client.getPort());
+        if (stall) {
+            // Two truncated responses, then silent peers at ServerHello and START_TUNNEL.
+            assertEquals(0, client.mainloop(30, 1));
+            assertEquals(0, client.mainloop(30, 1));
+            assertEquals(3, refreshes);
+            for (int attempt = 4; attempt <= 5; attempt++) {
+                long started = SystemClock.elapsedRealtime();
+                checkDuringRecovery(client);
+                long elapsed = SystemClock.elapsedRealtime() - started;
+                assertTrue("timeout " + elapsed, elapsed >= 19000 && elapsed < 27000);
+                assertEquals(attempt, refreshes);
+            }
+        }
+    }
+
+    private void checkDuringRecovery(Client client) throws Exception {
+        retry = new CountDownLatch(1);
+        FutureTask<Boolean> local = new FutureTask<>(() -> {
+            assertTrue(retry.await(3, TimeUnit.SECONDS));
+            Thread.sleep(400);
+            // Fill the 32-packet outgoing queue before the local question.
+            try (DatagramSocket flood = new DatagramSocket(); DatagramSocket socket = new DatagramSocket()) {
+                vpnNetwork().bindSocket(flood);
+                flood.connect(InetAddress.getByName("198.51.100.2"), 5555);
+                for (int i = 0; i < 80; i++)
+                    flood.send(new DatagramPacket(new byte[32], 32));
+                connectDns(socket, InetAddress.getByName(resolver));
+                socket.setSoTimeout(1800);
+                byte[] wire = dns("office-printer.local", false, Type.A);
+                socket.send(new DatagramPacket(wire, wire.length));
+                DatagramPacket answer = new DatagramPacket(new byte[2048], 2048);
+                socket.receive(answer);
+                Message result = new Message(java.util.Arrays.copyOf(answer.getData(), answer.getLength()));
+                assertEquals("10.0.2.51", result.getSection(Section.ANSWER).get(0).rdataToString());
+            }
+            return true;
+        });
+        new Thread(local).start();
+        // Yield after the real native retry delay, without a manual pause.
+        assertEquals(0, client.mainloop(30, 3));
+        assertTrue(local.get(5, TimeUnit.SECONDS));
+    }
+
     @Test public void tunnelSwap() throws Exception {
         org.junit.Assume.assumeTrue("true".equals(InstrumentationRegistry.getArguments().getString("routes")));
         ArrayBlockingQueue<OpenVpnService> services = new ArrayBlockingQueue<>(1);
@@ -168,14 +328,22 @@ public class TunnelTest {
             assertEquals(0, GpSession.authenticate(client, new String[]{"alice","gateway-ticket",null}, true, new String[3]));
             assertEquals(0, client.makeCSTPConnection());
             splitEnabled = "true".equals(InstrumentationRegistry.getArguments().getString("splitDns"));
-            if (splitEnabled) split = new SplitDns(ctx);
+            if (splitEnabled) split = new SplitDns(ctx, mdns
+                    ? WifiMdns.parseHosts("office-printer.local=10.0.2.51") : null);
             assertTrue(client.install());
             client.rules.startWatching(client, splitEnabled);
+            if (handoff) changeGateway(client);
             // A due timer must fire once and disarm while no addresses are installed.
             DestinationRules.scheduleExpiry(client, SystemClock.elapsedRealtime() + 100);
             FutureTask<Boolean> traffic = new FutureTask<>(() -> {
                 try {
+                    if (handoff) assertTrue(restored.await(5, TimeUnit.SECONDS));
                     Thread.sleep(500);
+                    if (mdns) {
+                        InetAddress[] resolved = vpnNetwork().getAllByName("office-printer.local");
+                        assertEquals("10.0.2.51", resolved[0].getHostAddress());
+                        multicastLookup();
+                    }
                     if (virtual) truncatedLookup();
                     fallbackLookup();
                     outsideLookup(resolver);
@@ -196,19 +364,27 @@ public class TunnelTest {
                     }
                     Thread.sleep(300);
                     return true;
-                } finally { client.cancel(); }
+                } finally {
+                    cancelledAt = SystemClock.elapsedRealtime();
+                    client.cancel();
+                }
             });
             new Thread(traffic).start();
-            client.mainloop(-1, 10);
+            client.mainloop(handoff ? 30 : -1, 10);
             assertTrue(traffic.get(8, TimeUnit.SECONDS));
+            if (stall) {
+                long logout = SystemClock.elapsedRealtime() - cancelledAt;
+                assertTrue("logout " + logout, logout >= 3500 && logout < 7000);
+            }
             assertEquals(1, expiryChecks);
             assertEquals(1, replacements);
             assertArrayEquals(InetAddress.getByName(virtual ? "8.8.8.8" : DNS).getAddress(), rebuildSource);
             String activity = client.rules.history.snapshot(SystemClock.elapsedRealtime());
-            String expected = virtual ? "REDIRECTED × " + (splitEnabled ? 3 : 2) : "DROPPED × 2";
+            String expected = virtual ? "REDIRECTED × " + (mdns ? 4 : splitEnabled ? 3 : 2) : "DROPPED × 2";
             assertTrue(activity, activity.contains(expected));
             assertTrue(activity.contains("VPN 1 · A · NOERROR"));
             assertEquals(splitEnabled, activity.contains("Phone · A · NOERROR"));
+            assertEquals(activity, mdns, activity.contains("Wi-Fi mDNS · A · NOERROR"));
             assertTrue(client.rules.covers(InetAddress.getByName(HOST)));
         } finally {
             if (split != null) split.close();

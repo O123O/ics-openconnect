@@ -144,9 +144,12 @@ public class OpenVpnService extends VpnService {
 		mVPNLog.saveToFile(getCacheDir().getAbsolutePath() + "/logdata.ser");
 	}
 
-	private synchronized boolean doStopVPN() {
-		if (mVPN != null) {
-			mVPN.stopVPN();
+	// The VPN thread publishes state under its control lock. Do not hold
+	// the service monitor while calling back into that thread.
+	private boolean doStopVPN() {
+		OpenConnectManagementThread vpn = mVPN;
+		if (vpn != null) {
+			vpn.stopVPN();
 			return true;
 		}
 		return false;
@@ -176,15 +179,19 @@ public class OpenVpnService extends VpnService {
 
 	@SuppressLint("UnspecifiedRegisterReceiverFlag")
     private void registerDeviceStateReceiver(OpenVPNManagement management) {
-		// Registers BroadcastReceiver to track network connection changes.
 		IntentFilter filter = new IntentFilter();
-		filter.addAction(ConnectivityManager.CONNECTIVITY_ACTION);
 		filter.addAction(DeviceStateReceiver.PREF_CHANGED);
 		filter.addAction(Intent.ACTION_SCREEN_OFF);
 		filter.addAction(Intent.ACTION_SCREEN_ON);
 		mDeviceStateReceiver = new DeviceStateReceiver(management, mPrefs,
 				!"gp".equals(profile.mPrefs.getString("vpn_protocol", "")) ||
 				profile.mPrefs.getBoolean(GpSession.AUTO, true));
+		if (Build.VERSION.SDK_INT >= 31 && "gp".equals(profile.mPrefs.getString("vpn_protocol", ""))
+				&& profile.mPrefs.getBoolean(GpSession.AUTO, true)) {
+			mDeviceStateReceiver.watchUplink(getSystemService(ConnectivityManager.class), mHandler);
+		} else {
+			filter.addAction(ConnectivityManager.CONNECTIVITY_ACTION);
+		}
 		keepAlives = new KeepAlive.Controller(this, mDeviceStateReceiver);
 		if (android.os.Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
 			registerReceiver(mDeviceStateReceiver, filter, Context.RECEIVER_EXPORTED);
@@ -198,6 +205,7 @@ public class OpenVpnService extends VpnService {
 			keepAlives = null;
 		}
 		if (mDeviceStateReceiver != null) {
+			mDeviceStateReceiver.stopWatching(getSystemService(ConnectivityManager.class));
 			unregisterReceiver(mDeviceStateReceiver);
 			mDeviceStateReceiver = null;
 		}
@@ -406,7 +414,8 @@ public class OpenVpnService extends VpnService {
 	public synchronized void setConnectionState(OpenConnectManagementThread source, int state) {
 		if (mVPN != source) return;
 		if (state == OpenConnectManagementThread.STATE_CONNECTED &&
-				mConnectionState != OpenConnectManagementThread.STATE_CONNECTED) {
+				mConnectionState != OpenConnectManagementThread.STATE_CONNECTED &&
+				mConnectionState != OpenConnectManagementThread.STATE_RECONNECTING) {
 			startTime = new Date();
 			mHandler.post(() -> FeedbackFragment.recordUse(getApplicationContext(), true));
 		}

@@ -3,6 +3,12 @@
     <string name="destination_enable">Route selected destinations</string>
     <string name="destination_hint">Overrides split tunnel settings. VPN DNS, 10.0.0.0/8, advertised private subnets and your rules use the VPN. Other IPv4 traffic goes directly. IPv6 stays blocked on IPv4-only VPNs. Reconnect to apply.</string>
     <string name="destination_split_dns">Split DNS</string>
+    <string name="destination_wifi_mdns">Wi-Fi mDNS for .local</string>
+    <string name="destination_wifi_mdns_hint"><b>On is recommended</b> for devices like printer.local on trusted Wi-Fi. Nearby devices can see these lookups. VPN domain rules take priority. Reconnect to apply.</string>
+    <string name="destination_wifi_mdns_permission">Allow local network access in Android app permissions to use Wi-Fi mDNS.</string>
+    <string name="destination_local_hosts">Fixed .local addresses</string>
+    <string name="destination_local_hosts_hint">Optional for devices with a stable IP when Wi-Fi discovery is unreliable. Works only on a matching Wi-Fi subnet. Reconnect to apply.</string>
+    <string name="destination_local_hosts_format">Enter one name and private IPv4 address per line, for example printer.local=192.168.1.50. Use only on trusted networks.</string>
     <string name="destination_split_dns_hint"><b>On is recommended</b> if you’ve listed all private domains. Matching UDP lookups use VPN DNS. Others use phone DNS. Leave off to use VPN DNS for all. Reconnect to apply.</string>
     <string name="destination_virtual_dns">Virtual DNS</string>
     <string name="destination_virtual_dns_hint"><b>On is recommended.</b> Android uses local DNS addresses. UDP fallback queries sent to 8.8.8.8 follow your Split DNS rules. TCP DNS and other traffic to that IP use the VPN. Reconnect to apply.</string>

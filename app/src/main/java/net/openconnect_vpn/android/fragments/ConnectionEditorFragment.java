@@ -67,6 +67,23 @@ public class ConnectionEditorFragment extends PreferenceFragment
     HashMap<String,Integer> fileSelectMap = new HashMap<String,Integer>();
 
     private final int IDX_TOKEN_STRING = 65536;
+    private static final int REQUEST_LOCAL_NETWORK = 74;
+
+    private boolean localNetworkAllowed() {
+        return android.os.Build.VERSION.SDK_INT < 37 || getActivity().checkSelfPermission(
+                android.Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != REQUEST_LOCAL_NETWORK || !isAdded()) return;
+        if (localNetworkAllowed()) {
+            ((android.preference.SwitchPreference)findPreference(DestinationRules.WIFI_MDNS)).setChecked(true);
+        } else {
+            android.widget.Toast.makeText(getActivity(), R.string.destination_wifi_mdns_permission,
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
 
 	@Override
     public void onCreate(Bundle savedInstanceState) {
@@ -83,6 +100,17 @@ public class ConnectionEditorFragment extends PreferenceFragment
         addPreferencesFromResource(R.xml.pref_openconnect);
         setClickListeners();
         findPreference(DestinationRules.ACTIVE).setEnabled(android.os.Build.VERSION.SDK_INT >= 33);
+        findPreference(DestinationRules.WIFI_MDNS).setOnPreferenceChangeListener((pref, value) -> {
+            if (!Boolean.TRUE.equals(value) || localNetworkAllowed()) return true;
+            requestPermissions(new String[]{android.Manifest.permission.ACCESS_LOCAL_NETWORK}, REQUEST_LOCAL_NETWORK);
+            return false;
+        });
+        findPreference(DestinationRules.LOCAL_HOSTS).setOnPreferenceChangeListener((pref, value) -> {
+            if (DestinationRules.validLocalHosts((String)value)) return true;
+            android.widget.Toast.makeText(getActivity(), R.string.destination_local_hosts_format,
+                    android.widget.Toast.LENGTH_LONG).show();
+            return false;
+        });
         for (String key : new String[]{DestinationRules.DOMAINS, DestinationRules.NETWORKS}) {
             findPreference(key).setOnPreferenceChangeListener((pref, value) -> {
                 boolean domains = DestinationRules.DOMAINS.equals(key);
@@ -117,6 +145,7 @@ public class ConnectionEditorFragment extends PreferenceFragment
     @Override
 	public void onResume() {
         super.onResume();
+        updateMdnsHint(mPrefs.getSharedPreferences());
         updatePref(mPrefs.getSharedPreferences(), AppRouting.MODE);
         updatePref(mPrefs.getSharedPreferences(), GpSession.HOURS);
         findPreference("gp_session").setEnabled("gp".equals(mProfile.mPrefs.getString("vpn_protocol", "")));
@@ -131,6 +160,12 @@ public class ConnectionEditorFragment extends PreferenceFragment
                 .unregisterOnSharedPreferenceChangeListener(this);
     }
 
+    private void updateMdnsHint(SharedPreferences sp) {
+        findPreference(DestinationRules.WIFI_MDNS).setSummary(
+                sp.getBoolean(DestinationRules.WIFI_MDNS, false) && !localNetworkAllowed()
+                        ? R.string.destination_wifi_mdns_permission : R.string.destination_wifi_mdns_hint);
+    }
+
     private void updateSplitControls(SharedPreferences sp) {
         boolean manual = !sp.getBoolean(DestinationRules.ACTIVE, false);
         findPreference("split_tunnel_mode").setEnabled(manual);
@@ -139,6 +174,8 @@ public class ConnectionEditorFragment extends PreferenceFragment
     }
 
     private void updatePref(SharedPreferences sp, String key) {
+        if (DestinationRules.LOCAL_HOSTS.equals(key)) return;
+        if (DestinationRules.WIFI_MDNS.equals(key)) updateMdnsHint(sp);
         if (DestinationRules.ACTIVE.equals(key) || "split_tunnel_mode".equals(key)) updateSplitControls(sp);
         if (AppRouting.MODE.equals(key) || AppRouting.APPS.equals(key)) {
             findPreference("app_routing").setSummary(AppRouting.summary(getActivity(), sp));

@@ -43,8 +43,10 @@ public class ConnectionEditorActivity extends Activity {
         super.onCreate(savedInstanceState);
         ScreenInsets.install(this);
 
-        ConnectionEditorFragment frag = new ConnectionEditorFragment();
         mUUID = getIntent().getStringExtra(getPackageName() + ".profileUUID");
+        // Keep the fragment that requested local network access across rotation.
+        if (getFragmentManager().findFragmentById(android.R.id.content) != null) return;
+        ConnectionEditorFragment frag = new ConnectionEditorFragment();
         Bundle args = new Bundle();
         args.putString("profileUUID", mUUID);
         frag.setArguments(args);

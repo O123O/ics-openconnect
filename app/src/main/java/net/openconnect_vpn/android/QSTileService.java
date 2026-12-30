@@ -75,6 +75,10 @@ public class QSTileService extends TileService {
                     }
 //                    Toast.makeText(this, getString(R.string.state_connected_to, service.profile.getName()), Toast.LENGTH_SHORT).show();
                     break;
+                case OpenConnectManagementThread.STATE_RECONNECTING:
+                    tileState = Tile.STATE_ACTIVE;
+                    tileLabel = service.getConnectionStateName();
+                    break;
                 case OpenConnectManagementThread.STATE_DISCONNECTED:
                     tileState = Tile.STATE_INACTIVE;
                     profileName = service.getReconnectName();
@@ -102,7 +106,8 @@ public class QSTileService extends TileService {
     }
 
     private void toggle() {
-        if (mConnectionState == OpenConnectManagementThread.STATE_CONNECTED) {
+        if (mConnectionState == OpenConnectManagementThread.STATE_CONNECTED ||
+                mConnectionState == OpenConnectManagementThread.STATE_RECONNECTING) {
             mConn.service.stopVPN();
         } else if (mConnectionState == OpenConnectManagementThread.STATE_DISCONNECTED) {
             mConn.service.startReconnectActivity(this);

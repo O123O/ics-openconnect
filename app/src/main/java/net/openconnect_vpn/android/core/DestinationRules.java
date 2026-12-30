@@ -31,6 +31,9 @@ import java.util.Set;
 /** VPN-thread state. Never persist DNS questions or learned addresses. Android 13+. */
 public final class DestinationRules {
     public static final String SPLIT_DNS = "destination_split_dns";
+    public static final String WIFI_MDNS = "destination_wifi_mdns";
+    public static final String LOCAL_HOSTS = "destination_local_hosts";
+
     public static final String VIRTUAL_DNS = "destination_virtual_dns";
     public static final String BLOCK_FALLBACK = "destination_block_fallback";
     public static final String EXCLUSIONS = "destination_gateway_exclusions";
@@ -46,6 +49,16 @@ public final class DestinationRules {
     private final Set<IpPrefix> networks = new HashSet<>();
     private final Set<InetAddress> resolvers = new LinkedHashSet<>();
     DnsHistory history = new DnsHistory();
+
+    public static boolean validLocalHosts(String entries) {
+        if (android.os.Build.VERSION.SDK_INT < 33) return false;
+        try {
+            WifiMdns.parseHosts(entries);
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
 
     private int resolverNumber(InetAddress dns) {
         int index = 0;
@@ -385,6 +398,7 @@ public final class DestinationRules {
             boolean direct = matches(q.getName(), exact, suffixes);
             if (q.getDClass() != DClass.IN) return dropInvalid ? DROP : DELIVER;
             if (splitQuery && !direct && alias == null) {
+                if (android.os.Build.VERSION.SDK_INT < 33) return DROP;
                 Alias expired = targets.get(q.getName());
                 if (expired != null && expired.retryUntil > now) return DROP;
                 redirected = phone.resolve(packet, udp, msg, wire, history, now);

@@ -8,7 +8,10 @@ if not serial.startswith("emulator-"):
     raise SystemExit("Select a test emulator with ANDROID_SERIAL")
 adb = ["adb", "-s", serial]
 events = []
-split_dns = "--split-dns" in sys.argv
+stall = "--stall" in sys.argv
+handoff = "--handoff" in sys.argv or stall
+mdns = "--mdns" in sys.argv or handoff
+split_dns = "--split-dns" in sys.argv or mdns
 virtual_dns = "--virtual-dns" in sys.argv
 routes = "--routes" in sys.argv or split_dns or virtual_dns
 
@@ -19,6 +22,21 @@ def checksum(data):
     while total >> 16:
         total = (total & 65535) + (total >> 16)
     return struct.pack("!H", 65535-total)
+
+class GatewayServer(http.server.HTTPServer):
+    configs = 0
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if stall and self.configs == 3 and "tls-stall" not in events:
+            events.append("tls-stall")
+            with sock:
+                sock.settimeout(26)
+                while sock.recv(4096):
+                    pass
+            raise ConnectionAbortedError()
+        return self.context.wrap_socket(sock, server_side=True), addr
+
 
 class Portal(http.server.BaseHTTPRequestHandler):
     def send_packet(self, hdr, pkt, payload):
@@ -56,6 +74,11 @@ class Portal(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path.startswith("/ssl-tunnel-connect.sslvpn?")
+        if stall and self.server.configs == 4:
+            events.append("stall")
+            self.connection.settimeout(26)
+            self.rfile.read(1)
+            return
         self.wfile.write(b"START_TUNNEL")
         waiting = None
         if not routes:
@@ -146,6 +169,11 @@ class Portal(http.server.BaseHTTPRequestHandler):
             if events.count("gateway") == 4:
                 body = body.replace("gateway-ticket", "empty")
         elif path == "/ssl-vpn/logout.esp":
+            if stall:
+                events.append("logout")
+                self.connection.settimeout(8)
+                self.rfile.read(1)
+                return
             body = "<response><status>success</status></response>"
         elif path == "/ssl-vpn/login.esp" and form.get("portal-userauthcookie") == ["challenge"]:
             events.append("challenge")
@@ -177,6 +205,21 @@ class Portal(http.server.BaseHTTPRequestHandler):
                     "", "", "", "", "tunnel", "-1", "4100"]
             body = "<jnlp><application-desc>" + "".join(f"<argument>{x}</argument>" for x in args) + "</application-desc></jnlp>"
         elif path == "/ssl-vpn/getconfig.esp":
+            self.server.configs += 1
+            if stall and self.server.configs in (2, 3):
+                self.send_response(200)
+                if self.server.configs == 2:
+                    events.append("short-length")
+                    self.send_header("Content-Length", "64")
+                    self.end_headers()
+                else:
+                    events.append("short-chunk")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"40\r\n")
+                self.wfile.write(b"<response>")
+                self.close_connection = True
+                return
             body = ("<response><ip-address>192.0.2.5</ip-address><gw-address>127.0.0.1</gw-address>"
                     "<unknown-field>private-marker</unknown-field>"
                     "<exclude-split-tunneling-domain><member>*.skip.example.org</member>"
@@ -204,13 +247,13 @@ class Portal(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode())
 
-with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Portal) as server:
+with tempfile.TemporaryDirectory() as tmp, GatewayServer(("127.0.0.1", 0), Portal) as server:
     key, cert = tmp + "/key", tmp + "/cert"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-subj", "/CN=localhost", "-keyout", key, "-out", cert], check=True, stderr=subprocess.DEVNULL)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.context = context
     threading.Thread(target=server.serve_forever, daemon=True).start()
     subprocess.run(adb + ["reverse", "--no-rebind", "tcp:18443", f"tcp:{server.server_port}"], check=True)
     try:
@@ -220,16 +263,25 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             extra += ["-e", "virtualDns", "true"]
         if split_dns:
             extra += ["-e", "splitDns", "true"]
+        if stall:
+            extra += ["-e", "stall", "true"]
+        if handoff:
+            extra += ["-e", "handoff", "true"]
+        if mdns:
+            extra += ["-e", "mdns", "true"]
         result = subprocess.check_output(adb + ["shell", "am", "instrument", "-w", *extra,
             "net.openconnect_vpn.android.gpsaml.test/androidx.test.runner.AndroidJUnitRunner"],
-            text=True, timeout=70)
+            text=True, timeout=95 if stall else 70)
         print(result)
         if routes:
             outside = [] if split_dns else ["public-query"]
             if virtual_dns:
                 outside = ["fallback", "fallback"] + outside
             tcp = ["truncated", "tcp-answer"] if virtual_dns else []
-            expected = ["gateway-prelogin", "gateway", *tcp, *outside, "dns", *outside, "routed"]
+            failures = ["short-length", "short-chunk", "tls-stall", "stall"] if stall else []
+            expected = ["gateway-prelogin", "gateway", *failures, *tcp, *outside, "dns", *outside, "routed"]
+            if stall:
+                expected.append("logout")
             assert "OK (1 test)" in result and events == expected, events
             sys.exit(0)
         expected = []

@@ -106,6 +106,29 @@ response too large for the tunnel, or a truncated response from the phone
 resolver, returns a lookup error. Existing IP routes and app selection still
 apply regardless of which resolver answered.
 
+### Wi-Fi mDNS for .local
+
+Use this option on trusted Wi-Fi to find LAN devices such as `printer.local`.
+Enable **Split DNS**, then **Wi-Fi mDNS for .local** in the profile. Grant
+local network access when Android 17 prompts you and reconnect. The option
+defaults to off. Leave LAN names out of **VPN domains**. Explicit VPN names,
+wildcards and aliases learned from VPN DNS still take priority.
+
+For other `.local` names, the app asks the current Wi-Fi network for IPv4
+and IPv6 addresses. Nearby devices can see these multicast questions and
+can supply answers. The app accepts only addresses on the Wi-Fi link and
+omits IPv6 link-local addresses, which require an interface scope. It sends
+up to three attempts per lookup, with no idle polling or multicast lock.
+Without Wi-Fi or permission the lookup fails locally. The app does not
+retry that question through regular DNS. Existing IP routes still apply.
+
+If Wi-Fi drops multicast traffic, enter a **Fixed .local addresses** entry
+such as `printer.local=192.168.1.50` and reconnect. Use one exact name and
+one private IPv4 address per line, up to 64 entries. Reserve the address
+on the router to keep it stable. An entry skips multicast, returns only
+IPv4 and works only when the address is on the current Wi-Fi subnet. Other
+Wi-Fi networks can use the same subnet, so keep device authentication enabled.
+
 ### Virtual DNS
 
 Enable **Virtual DNS** under **Destination rules → Route selected destinations**
@@ -216,11 +239,21 @@ make -C external -j8 ARCH_LIST="arm64 x86_64" NDK="$ANDROID_HOME/ndk/27.2.124790
 ```
 
 The native build applies `external/gp-saml.patch` automatically. Rebuild the
-native libraries when updating from a version without Virtual DNS. Gradle
+native libraries whenever the patch changes, including the gateway handoff update. Gradle
 alone does not build the shared libraries. Debug output is in
 `app/build/outputs/apk/debug/`. Without a local signing configuration,
 `app/build/outputs/apk/release/app-release-unsigned.apk` must be signed
 with your own key. Keep private keys and credentials outside the repository.
+
+With the OpenConnect submodule checked out, run the native recovery tests
+on Linux with Python 3, GNU patch and a C compiler. These use simulated
+clocks and sockets to check ESP recovery, interrupted HIP checks, IPv4/IPv6
+gateway changes, port preservation and deadlines under continuous DNS traffic.
+
+```sh
+python3 misc/test-esp-recovery.py
+python3 misc/test-gp-handoff.py
+```
 
 ## Test on a dedicated Android 17 emulator
 
@@ -255,6 +288,35 @@ a packet to the newly routed address.
     # Requires working network DNS for example.com on the emulator.
     python3 misc/test-saml.py --split-dns
     python3 misc/test-saml.py --virtual-dns --split-dns
+)
+```
+
+On a dedicated Android 17 emulator with default Wi-Fi addressing, a fresh
+debug install and no active VPN, exercise the local network permission
+prompt, fixed addresses, multicast retries and unicast answers with both
+resolver modes. The permission test first denies and then grants access.
+The handoff tests simulate a stale IPv6 gateway, fill the outgoing VPN
+queue with 80 packets, check a local hostname during retries and restore
+the session over IPv4. They also require working network DNS for example.com.
+The longer `--stall` test adds truncated HTTP bodies and a silent server at
+the TLS handshake, tunnel startup and logout.
+
+```sh
+(
+    set -e
+    export ANDROID_SERIAL=emulator-5582
+    pkg=net.openconnect_vpn.android.gpsaml
+    trap 'adb shell appops set "$pkg" ACTIVATE_VPN default
+          adb shell pm revoke "$pkg" android.permission.ACCESS_LOCAL_NETWORK' EXIT
+    adb shell am instrument -w -e mdnsPrompt true \
+        -e class net.openconnect_vpn.android.core.AppRoutingTest#editProfile \
+        "$pkg.test/androidx.test.runner.AndroidJUnitRunner"
+    adb shell appops set "$pkg" ACTIVATE_VPN allow
+    python3 misc/test-saml.py --mdns
+    python3 misc/test-saml.py --virtual-dns --mdns
+    python3 misc/test-saml.py --handoff
+    python3 misc/test-saml.py --virtual-dns --handoff
+    python3 misc/test-saml.py --virtual-dns --stall
 )
 ```
 
@@ -302,10 +364,28 @@ is still required. Signing in on an earlier build does not populate this cache.
 **Reuse last gateway** uses the saved gateway on reconnect. Turn it off to
 request the gateway list from the portal using the saved ticket. If the ticket
 is rejected the app starts a new sign-in. **Automatic reconnect** enables the
-five-minute retry window for transient errors, including time offline.
-Turning it off still permits scheduled rekey and intentional screen resume. Manual disconnect never initiates a new login.
+five-minute retry window for transient errors, including time offline and
+the first fallback from ESP to HTTPS. Turning it off still permits scheduled
+rekey and intentional screen resume. Manual disconnect never initiates a new login.
 **Clear saved sign-in** removes the local ticket and key without revoking
 server sessions or signing you out of your web browser.
+
+On Android 12 and later, automatic reconnect listens for changes to the
+underlying network. During recovery the app shows **Reconnecting**. When
+switching networks, the app looks up the gateway on the new network so a
+carrier-specific IPv6 address can be replaced by a usable Wi-Fi address
+and vice versa. The gateway hostname, ports and authenticated session are
+preserved. If the first address fails, the app tries alternate answers and
+refreshes DNS at increasing intervals during recovery. There are no periodic
+gateway lookups on a healthy tunnel.
+
+During recovery, TCP connection attempts have an eight-second limit within
+a 20-second deadline for the entire attempt, including TLS and tunnel setup.
+Local DNS continues during these waits and retry delays. When the outgoing
+queue fills, the app drops excess VPN traffic to keep reading DNS requests.
+Wi-Fi mDNS requires an active Wi-Fi connection to the same LAN. The Quick
+Settings tile can cancel recovery. On disconnect, the app allows up to four
+seconds for the gateway logout request.
 
 The encrypted record contains the portal credentials, username, expiry and
 optional gateway. The file is in the app's no-backup directory. AES-GCM uses

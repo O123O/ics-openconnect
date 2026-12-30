@@ -30,18 +30,22 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.net.InetAddress;
 import java.security.MessageDigest;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Formatter;
 import java.util.HashMap;
 import java.util.Locale;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Network;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
@@ -52,6 +56,7 @@ import android.preference.PreferenceManager;
 import android.util.Base64;
 
 import org.infradead.libopenconnect.LibOpenConnect;
+import org.xbill.DNS.Name;
 
 import net.openconnect_vpn.android.AuthFormHandler;
 import net.openconnect_vpn.android.R;
@@ -68,6 +73,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	public static final int STATE_CONNECTING = 4;
 	public static final int STATE_CONNECTED = 5;
 	public static final int STATE_DISCONNECTED = 6;
+	public static final int STATE_RECONNECTING = 7;
 
 	private Context mContext;
 	private VpnProfile mProfile;
@@ -107,6 +113,9 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 
 	private boolean mRequestPause;
 	private volatile boolean mRequestDisconnect;
+	private GpHandoff handoff;
+	private boolean gatewayActive, recovering, betweenLoops, refreshPeer;
+
 	private boolean cachedAttempt, certificateException;
 
 
@@ -334,7 +343,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			if (replacement == null) return false;
 			ParcelFileDescriptor previous = tunnel;
 			tunnel = replacement;
-			if (phoneDns != null) phoneDns.attach(replacement, tunnelMtu);
+			if (Build.VERSION.SDK_INT >= 33 && phoneDns != null) phoneDns.attach(replacement, tunnelMtu);
 			try {
 				return setupTunFD(replacement.getFd()) == 0;
 			} finally {
@@ -372,16 +381,38 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		// Called before each native TCP reconnect, including the first.
 		public boolean onRetryAllowed() {
 			synchronized (mMainloopLock) {
-				return !mRequestDisconnect && startRetryTimer();
+				if (mRequestDisconnect || !startRetryTimer()) return false;
+				markRecovering();
+				return true;
+			}
+		}
+
+		// Called on the VPN thread after a failed native attempt and retry sleep.
+		// Return true to close both transports and re-enter resumeTransport().
+		public boolean onRefreshPeer() {
+			synchronized (mMainloopLock) {
+				long now = SystemClock.elapsedRealtime();
+				if (handoff == null || !recovering || mRequestPause || mRequestDisconnect ||
+						retries.expired(now) || !handoff.retryDue(now)) return false;
+				refreshPeer = true;
+				return true;
 			}
 		}
 
 		@Override public void onReconnected() {
 			synchronized (mMainloopLock) {
 				if (retries.expired(SystemClock.elapsedRealtime())) stopVPN();
+				if (mRequestPause || refreshPeer || mRequestDisconnect) return;
 				resetRetryTimer();
 			}
 			if (!mRequestDisconnect && !refreshRoutes()) stopVPN();
+			synchronized (mMainloopLock) {
+				if (!mRequestDisconnect && !mRequestPause && !refreshPeer && recovering) {
+					recovering = false;
+					setState(STATE_CONNECTED);
+					log("VPN transport restored");
+				}
+			}
 		}
 
 		public void onProgress(int level, String msg) {
@@ -408,8 +439,9 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		} catch (RuntimeException e) {
 			log("VPN setup failed (" + e.getClass().getSimpleName() + ")");
 		} finally {
-			setState(STATE_DISCONNECTED);
 			synchronized (mMainloopLock) {
+				gatewayActive = false;
+				setState(STATE_DISCONNECTED);
 				resetRetryTimer();
 				if (mOC != null) mOC.destroy();
 				mOC = null;
@@ -932,6 +964,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		}
 
 		connectionInfo = mOC.getIPInfo();
+		Map<Name, InetAddress> localHosts = null;
 		if (mPrefs.getBoolean(DestinationRules.ACTIVE, false)) {
 			try {
 				if (Build.VERSION.SDK_INT < 33) throw new IllegalArgumentException();
@@ -942,6 +975,8 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 						mPrefs.getBoolean(DestinationRules.VIRTUAL_DNS, false));
 				logExclusions();
 				splitDnsEnabled = mPrefs.getBoolean(DestinationRules.SPLIT_DNS, false);
+				if (splitDnsEnabled && getBoolPref(DestinationRules.WIFI_MDNS))
+					localHosts = WifiMdns.parseHosts(getStringPref(DestinationRules.LOCAL_HOSTS));
 			} catch (IllegalArgumentException invalid) {
 				errorAlert(mContext.getString(R.string.destination_error));
 				return false;
@@ -972,7 +1007,10 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			java.util.Arrays.fill(issued, null);
 			if (ticket != null) java.util.Arrays.fill(ticket.fields, null);
 			publishIPInfo();
-			setState(STATE_CONNECTED);
+			synchronized (mMainloopLock) {
+				gatewayActive = gp && automatic;
+				setState(STATE_CONNECTED);
+			}
 			updateStatPref("connect");
 
 			if(getBoolPref("use_dtls"))
@@ -981,7 +1019,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			if (gp && automatic) GpSession.watchRetries(mOC);
 			if (destinations != null) {
 				if (splitDnsEnabled) {
-					phoneDns = new SplitDns(mContext);
+					phoneDns = new SplitDns(mContext, localHosts);
 					phoneDns.attach(tunnel, tunnelMtu);
 				}
 				destinations.startWatching(mOC, splitDnsEnabled);
@@ -990,18 +1028,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				if (mOC.mainloop(automatic ? GpRetryWindow.SECONDS : -1, LibOpenConnect.RECONNECT_INTERVAL_MIN) < 0) {
 					break;
 				}
-				synchronized (mMainloopLock) {
-					if (mRequestDisconnect) {
-						// let the library send the BYE packet and wrap up
-						continue;
-					}
-					while (mRequestPause) {
-						try {
-							mMainloopLock.wait();
-						} catch (InterruptedException e) {
-						}
-					}
-				}
+				if (!resumeTransport()) return false;
 			}
 
 		} finally {
@@ -1014,14 +1041,83 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		return true;
 	}
 
-	public void reconnect() {
-		log("RECONNECT");
-		// if mRequestPause is false, this will drop the connection and immediately
-		// restart the mainloop
-		synchronized (mMainloopLock) {
-			if (mOC != null) {
-				mOC.pause();
+	// Called only on the VPN thread after native pause closed both sockets.
+	private boolean resumeTransport() {
+		synchronized (mMainloopLock) { betweenLoops = true; }
+		while (true) {
+			GpHandoff current;
+			InetAddress peer;
+			synchronized (mMainloopLock) {
+				while (mRequestPause && !mRequestDisconnect) {
+					try {
+						mMainloopLock.wait();
+					} catch (InterruptedException ignored) {}
+				}
+				if (mRequestDisconnect || !refreshPeer || Build.VERSION.SDK_INT < 31) {
+					betweenLoops = false;
+					return true;
+				}
+				if (!startRetryTimer()) {
+					stopVPN();
+					betweenLoops = false;
+					return true;
+				}
+				markRecovering();
+				current = handoff;
+				peer = current.next();
 			}
+			List<InetAddress> answers = peer == null
+					? GpHandoff.resolve(current.network, mOC.getDNSName()) : null;
+			synchronized (mMainloopLock) {
+				if (mRequestDisconnect) {
+					betweenLoops = false;
+					return true;
+				}
+				if (current != handoff || mRequestPause) continue;
+				if (answers != null)
+					peer = current.accept(answers, mOC.getHostname(), SystemClock.elapsedRealtime());
+				betweenLoops = false;
+				refreshPeer = false;
+				if (peer == null) {
+					log("Gateway lookup unavailable after network change, retaining previous address");
+				} else {
+					if (GpSession.updatePeer(mOC, peer.getAddress()) != 0) {
+						log("Could not update gateway address after network change");
+						return false;
+					}
+					log("Refreshed gateway on new network (IPv" + (peer.getAddress().length == 4 ? 4 : 6) + ")");
+				}
+				return true;
+			}
+		}
+	}
+
+	// Called with mMainloopLock held. Keep a single deadline across fast handoffs.
+	private void markRecovering() {
+		if (gatewayActive && !recovering && !mRequestDisconnect) {
+			recovering = true;
+			setState(STATE_RECONNECTING);
+		}
+	}
+
+	@Override public void reconnect(Network network) {
+		synchronized (mMainloopLock) {
+			if (mOC == null || mRequestDisconnect) return;
+			if (network != null) {
+				if (!gatewayActive) return;
+				handoff = new GpHandoff(network);
+				refreshPeer = true;
+				// Screen-off pause is intentional. An actual outage already
+				// started its deadline in networkLost(), which stays in force.
+				if (mRequestPause) return;
+				if (!startRetryTimer()) {
+					stopVPN();
+					return;
+				}
+				markRecovering();
+			}
+			log("RECONNECT");
+			if (!mRequestPause && !betweenLoops) mOC.pause();
 		}
 	}
 
@@ -1035,14 +1131,18 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	}
 
 	private void resetRetryTimer() {
+		handoff = null;
+		refreshPeer = false;
 		timer.removeCallbacks(expireRetries);
 		retries.reset();
 	}
 
 	@Override public void networkLost() {
 		synchronized (mMainloopLock) {
-			if ("gp".equals(getStringPref("vpn_protocol")) && !mRequestDisconnect &&
-					!startRetryTimer()) stopVPN();
+			if ("gp".equals(getStringPref("vpn_protocol")) && !mRequestDisconnect) {
+				if (!startRetryTimer()) stopVPN();
+				else markRecovering();
+			}
 		}
 	}
 
@@ -1052,7 +1152,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		synchronized (mMainloopLock) {
 			if (!mRequestPause && !mRequestDisconnect && mOC != null) {
 				mRequestPause = true;
-				mOC.pause();
+				if (!betweenLoops) mOC.pause();
 			}
 		}
 	}

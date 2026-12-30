@@ -34,7 +34,7 @@ public interface OpenVPNManagement {
 
 	int mBytecountInterval =2;
 
-	void reconnect();
+	void reconnect(android.net.Network network);
 
 	void pause();
 

@@ -38,6 +38,7 @@ public final class GpSession {
     private final long generation;
 
     static native void watchRetries(LibOpenConnect client);
+    static native int updatePeer(LibOpenConnect client, byte[] address);
 
     static boolean rejected(int result) {
         return result == -android.system.OsConstants.EACCES || result == -android.system.OsConstants.EPERM;
