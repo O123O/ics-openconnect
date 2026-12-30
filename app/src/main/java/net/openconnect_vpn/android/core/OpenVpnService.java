@@ -468,7 +468,19 @@ public class OpenVpnService extends VpnService {
 		});
 	}
 
+	private DnsHistory dnsHistory() {
+		OpenConnectManagementThread vpn = mVPN;
+		return vpn == null ? null : vpn.dnsHistory();
+	}
+
+	public String dnsSnapshot() {
+		DnsHistory history = dnsHistory();
+		return history == null ? "" : history.snapshot(android.os.SystemClock.elapsedRealtime());
+	}
+
 	public void clearLog() {
+		DnsHistory history = dnsHistory();
+		if (history != null) history.clear();
 		mVPNLog.clear();
 	}
 

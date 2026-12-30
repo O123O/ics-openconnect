@@ -122,6 +122,9 @@ public class TunnelTest {
             assertTrue(traffic.get(8, TimeUnit.SECONDS));
             assertEquals(1, expiryChecks);
             assertEquals(1, replacements);
+            String activity = client.rules.history.snapshot(SystemClock.elapsedRealtime());
+            assertTrue(activity.contains("VPN 1 · A · NOERROR"));
+            assertEquals(splitEnabled, activity.contains("Phone · A · NOERROR"));
             assertTrue(client.rules.covers(InetAddress.getByName(HOST)));
         } finally {
             if (split != null) split.close();

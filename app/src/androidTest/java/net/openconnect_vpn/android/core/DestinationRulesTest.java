@@ -257,4 +257,49 @@ public class DestinationRulesTest {
         assertEquals(DestinationRules.DELIVER, rules.inspect(packet("ordinary.test", true, Type.A), 20, true, 2, null));
         assertFalse(rules.covers(InetAddress.getByName(HOST)));
     }
+
+    @Test public void dnsActivityObservesResponsesWithoutNames() throws Exception {
+        DestinationRules rules = rules();
+        String name = "private.example.org";
+        for (int code : new int[]{Rcode.NXDOMAIN, Rcode.SERVFAIL, Rcode.NOERROR}) {
+            Message reply = new Message(dns(name, false, Type.A));
+            reply.getHeader().setFlag(Flags.QR);
+            reply.getHeader().setRcode(code);
+            assertEquals(DestinationRules.DELIVER, rules.inspect(packet(name, false, Type.A), 20, false, 1, null));
+            assertEquals(DestinationRules.DELIVER, rules.inspect(envelope(reply.toWire(), true), 20, true, 44, null));
+        }
+        String text = rules.history.snapshot(1001);
+        assertTrue(text.contains("VPN 1 · A · NXDOMAIN · 43ms"));
+        assertTrue(text.contains("SERVFAIL"));
+        assertTrue(text.contains("NOERROR (0 answers)"));
+        assertFalse(text.contains(name));
+        assertFalse(text.contains(DNS));
+        assertFalse(text.contains(CLIENT));
+    }
+
+    @Test public void dnsActivityRejectsOldCallbacks() {
+        DnsHistory history = new DnsHistory();
+        long old = history.begin(0, 1, Type.A);
+        for (int i = 0; i < DnsHistory.LIMIT; i++) history.begin(1, 0, Type.AAAA);
+        history.finish(old, 2, Rcode.NXDOMAIN);
+        String snapshot = history.snapshot(3);
+        assertEquals(DnsHistory.LIMIT, snapshot.split("\n").length);
+        assertFalse(snapshot.contains("NXDOMAIN"));
+        assertTrue(snapshot.contains("Phone · AAAA · NO REPLY OBSERVED"));
+        long last = history.begin(4, 2, Type.A);
+        history.clear();
+        history.finish(last, 5, Rcode.SERVFAIL);
+        assertEquals("", history.snapshot(6));
+    }
+
+    @Test public void resolverOrderDefinesHistory() {
+        LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
+        ip.addr = CLIENT;
+        ip.DNS.add(DNS);
+        ip.DNS.add("192.0.2.54");
+        DestinationRules rules = new DestinationRules("*.example.org", "", ip);
+        assertSame(rules.history, rules.refreshed(ip, 1).history);
+        java.util.Collections.reverse(ip.DNS);
+        assertNotSame(rules.history, rules.refreshed(ip, 2).history);
+    }
 }

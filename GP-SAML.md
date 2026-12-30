@@ -101,6 +101,25 @@ response too large for the tunnel, or a truncated response from the phone
 resolver, returns a lookup error. Existing IP routes and app selection still
 apply regardless of which resolver answered.
 
+## Investigate a DNS failure
+
+With destination rules enabled, open **Log → ⋮ → DNS activity** immediately
+after the failure, before disconnecting. Reopen the view to refresh it.
+The latest 128 observations are kept in memory for the current connection.
+**Clear log** also clears this history. Changing the tunnel DNS list or its
+order resets the numbering and history.
+
+**VPN 1** is the first configured tunnel resolver. **Phone** indicates
+split DNS on the underlying network. The view covers observed UDP A and AAAA
+requests to VPN DNS and questions sent to phone DNS. It omits names, addresses
+and app identities. No additional requests or timers are used.
+
+**NXDOMAIN** means the resolver reported a missing name. **NOERROR (0 answers)**
+means the answer section was empty. **LOCAL SERVFAIL** indicates a locally
+generated error on the phone DNS path. **NO REPLY OBSERVED** includes pending
+requests. An observed VPN reply alone cannot confirm delivery to an app.
+Cache hits and encrypted DNS can leave no entry.
+
 ## Battery and idle connections
 
 Enable **GlobalProtect session → Battery-saving heartbeat** and reconnect

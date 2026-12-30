@@ -73,7 +73,13 @@ public class LogFragment extends ListFragment {
 		if (mConn.service == null) {
 			return true;
 		}
-		if(item.getItemId()==R.id.clearlog) {
+		if (item.getItemId() == R.id.dns_activity) {
+			new android.app.AlertDialog.Builder(mActivity)
+					.setTitle(R.string.dns_activity)
+					.setMessage(getString(R.string.dns_activity_hint) + "\n\n" + mConn.service.dnsSnapshot())
+					.setPositiveButton(android.R.string.ok, null).show();
+			return true;
+		} else if(item.getItemId()==R.id.clearlog) {
 			mConn.service.clearLog();
 			return true;
 		} else if(item.getItemId()==R.id.cancel) {

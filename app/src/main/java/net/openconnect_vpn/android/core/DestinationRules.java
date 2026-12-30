@@ -41,10 +41,23 @@ public final class DestinationRules {
     private final Set<Name> exact = new HashSet<>(), suffixes = new HashSet<>();
     private final Set<IpPrefix> networks = new HashSet<>();
     private final Set<InetAddress> resolvers = new LinkedHashSet<>();
+    DnsHistory history = new DnsHistory();
+
+    private int resolverNumber(InetAddress dns) {
+        int index = 0;
+        for (InetAddress server : resolvers) {
+            index++;
+            if (server.equals(dns)) return index;
+        }
+        throw new IllegalArgumentException();
+    }
+
     private static final class Query {
         final long until;
         final Alias alias;
-        Query(long now, Alias alias) {
+        final long event;
+        Query(long now, Alias alias, long event) {
+            this.event = event;
             this.until = now + 30000;
             this.alias = alias;
         }
@@ -192,6 +205,8 @@ public final class DestinationRules {
 
     DestinationRules refreshed(LibOpenConnect.IPInfo ip, long now) {
         DestinationRules updated = new DestinationRules(domains, ranges, ip, respectGateway);
+        // Server numbers identify positions in the ordered tunnel DNS list.
+        if (Arrays.equals(resolvers.toArray(), updated.resolvers.toArray())) updated.history = history;
         // Keep cached addresses routed to expiry. A policy change stops old
         // aliases from extending those routes, but their DNS stays private.
         boolean changed = !excluded.equals(updated.excluded) || !excludedSuffixes.equals(updated.excludedSuffixes);
@@ -283,7 +298,7 @@ public final class DestinationRules {
             boolean direct = matches(q.getName(), exact, suffixes);
             if (q.getDClass() != DClass.IN) return splitQuery ? DROP : DELIVER;
             if (splitQuery && !direct && alias == null) {
-                phone.resolve(packet, udp, msg, wire);
+                phone.resolve(packet, udp, msg, wire, history, now);
                 return DROP;
             }
             if (q.getType() != Type.A && q.getType() != Type.AAAA) return DELIVER;
@@ -291,17 +306,22 @@ public final class DestinationRules {
                     + packet[port + 1] + "/" + msg.getHeader().getID() + "/" + q.getType()
                     + "/" + q.getName().canonicalize();
             if (!incoming) {
+                long event = history.begin(now, resolverNumber(dns), q.getType());
                 if (pending.size() >= 512 && !pending.containsKey(key)) {
                     pending.values().removeIf(query -> query.until <= now);
-                    if (pending.size() >= 512) return DROP;
+                    if (pending.size() >= 512) {
+                        history.finish(event, now, DnsHistory.DROPPED);
+                        return DROP;
+                    }
                 }
                 // Remember how every VPN A/AAAA request was classified, including
                 // ordinary lookups when split DNS is off. An expired alias must
                 // never turn a pending VPN lookup into an ordinary one.
-                pending.put(key, new Query(now, alias));
+                pending.put(key, new Query(now, alias, event));
                 return DELIVER;
             }
             Query request = pending.remove(key);
+            if (request != null) history.finish(request.event, now, DnsHistory.outcome(msg));
             if (failed) return DELIVER;
             if (request == null || request.until <= now) return DROP;
             alias = request.alias;

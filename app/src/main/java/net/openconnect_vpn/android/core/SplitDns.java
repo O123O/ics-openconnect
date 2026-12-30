@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.os.CancellationSignal;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
@@ -77,17 +78,24 @@ final class SplitDns implements AutoCloseable {
         });
     }
 
-    void resolve(byte[] packet, int udp, Message question, byte[] wire) {
+    void resolve(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long now) {
+        long event = history.begin(now, 0, question.getQuestion().getType());
         // Backpressure drops the datagram. Never fall back to the corporate resolver.
-        if (!slots.tryAcquire()) return;
+        if (!slots.tryAcquire()) {
+            history.finish(event, now, DnsHistory.DROPPED);
+            return;
+        }
         if (!handler.post(() -> {
             // The initial network callback may still be in flight at tunnel startup.
-            if (uplink == null) handler.postDelayed(() -> start(packet, udp, question, wire), 250);
-            else start(packet, udp, question, wire);
-        })) slots.release();
+            if (uplink == null) handler.postDelayed(() -> start(packet, udp, question, wire, history, event), 250);
+            else start(packet, udp, question, wire, history, event);
+        })) {
+            slots.release();
+            history.finish(event, now, DnsHistory.DROPPED);
+        }
     }
 
-    private void start(byte[] packet, int udp, Message question, byte[] wire) {
+    private void start(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long event) {
         long started = generation;
         CancellationSignal signal = new CancellationSignal();
         active.add(signal);
@@ -103,7 +111,8 @@ final class SplitDns implements AutoCloseable {
                 if (!active.remove(signal)) return;
                 handler.removeCallbacks(this);
                 slots.release();
-                deliver(packet, udp, question, started == generation ? answer : null);
+                int outcome = deliver(packet, udp, question, started == generation ? answer : null);
+                history.finish(event, SystemClock.elapsedRealtime(), outcome);
             }
         }
         Lookup lookup = new Lookup();
@@ -120,17 +129,35 @@ final class SplitDns implements AutoCloseable {
         }
     }
 
-    private synchronized void deliver(byte[] original, int udp, Message question, byte[] answer) {
-        if (tunnel == null) return;
-        byte[] reply = response(original, udp, question, answer, mtu);
+    private synchronized int deliver(byte[] original, int udp, Message question, byte[] answer) {
+        if (tunnel == null) return DnsHistory.DROPPED;
+        Response response = buildResponse(original, udp, question, answer, mtu);
+        byte[] reply = response.packet;
         try {
-            Os.write(tunnel.getFileDescriptor(), reply, 0, reply.length);
+            if (Os.write(tunnel.getFileDescriptor(), reply, 0, reply.length) != reply.length)
+                return DnsHistory.DROPPED;
         } catch (ErrnoException | IOException ignored) {
             // Nonblocking TUN write failed. Let the requesting resolver retry.
+            return DnsHistory.DROPPED;
+        }
+        return response.outcome;
+    }
+
+    private static final class Response {
+        final byte[] packet;
+        final int outcome;
+        Response(byte[] packet, int outcome) {
+            this.packet = packet;
+            this.outcome = outcome;
         }
     }
 
     static byte[] response(byte[] original, int udp, Message question, byte[] answer, int mtu) {
+        return buildResponse(original, udp, question, answer, mtu).packet;
+    }
+
+    private static Response buildResponse(byte[] original, int udp, Message question, byte[] answer, int mtu) {
+        int outcome = DnsHistory.LOCAL_FAILURE;
         boolean v4 = (original[0] & 0xf0) == 0x40;
         int ip = v4 ? 20 : 40;
         boolean valid = false;
@@ -140,6 +167,7 @@ final class SplitDns implements AutoCloseable {
                 valid = result.getHeader().getFlag(Flags.QR) && !result.getHeader().getFlag(Flags.TC)
                         && result.getHeader().getCount(Section.QUESTION) == 1
                         && question.getQuestion().equals(result.getQuestion());
+                if (valid) outcome = DnsHistory.outcome(result);
             } catch (IOException | IllegalArgumentException ignored) {}
         }
         if (!valid) {
@@ -168,7 +196,7 @@ final class SplitDns implements AutoCloseable {
         buf.putShort(ip + 8, (short)question.getHeader().getID());
         short sum = checksum(buf, v4 ? 12 : 8, buf.capacity(), length + 17);
         buf.putShort(ip + 6, sum == 0 ? (short)0xffff : sum);
-        return buf.array();
+        return new Response(buf.array(), outcome);
     }
 
     private static short checksum(ByteBuffer buf, int start, int end, int sum) {

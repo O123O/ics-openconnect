@@ -14,4 +14,6 @@
     <string name="destination_failed">Android 无法更新路由，VPN 已停止。</string>
     <string name="destination_gateway_exclusions">遵循网关域名排除规则</string>
     <string name="destination_gateway_exclusions_hint">对网关排除所有端口的域名跳过动态 VPN 路由。DNS 和固定路由保持不变。重新连接后生效。</string>
+    <string name="dns_activity">DNS 活动</string>
+    <string name="dns_activity_hint">目标规则下最近的 UDP 查询，最新的在前。按顺序显示距今秒数、解析器、类型、响应和耗时。VPN 编号按 DNS 配置顺序排列。缓存命中可能不会显示。</string>
 </resources>

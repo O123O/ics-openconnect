@@ -14,4 +14,6 @@
     <string name="destination_failed">The VPN stopped because Android could not update its routes.</string>
     <string name="destination_gateway_exclusions">Respect gateway domain exclusions</string>
     <string name="destination_gateway_exclusions_hint">Skip dynamic VPN routes for gateway exclusions covering all ports. DNS and fixed routes stay unchanged. Reconnect to apply.</string>
+    <string name="dns_activity">DNS activity</string>
+    <string name="dns_activity_hint">Recent UDP lookups with destination rules, newest first. Age in seconds, resolver, type, response and elapsed time. VPN numbers follow tunnel DNS order. Cached lookups may be absent.</string>
 </resources>

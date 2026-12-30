@@ -81,7 +81,12 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	private LibOpenConnect mOC;
 	private ParcelFileDescriptor tunnel;
 	private AppRouting appRouting;
-	private DestinationRules destinations;
+	private volatile DestinationRules destinations;
+
+	DnsHistory dnsHistory() {
+		DestinationRules current = destinations;
+		return current == null ? null : current.history;
+	}
 	private SplitDns phoneDns;
 	private int tunnelMtu;
 	private LibOpenConnect.IPInfo connectionInfo;
