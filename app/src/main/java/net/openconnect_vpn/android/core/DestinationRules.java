@@ -31,10 +31,12 @@ import java.util.Set;
 /** VPN-thread state. Never persist DNS questions or learned addresses. Android 13+. */
 public final class DestinationRules {
     public static final String SPLIT_DNS = "destination_split_dns";
+    public static final String BLOCK_FALLBACK = "destination_block_fallback";
     public static final String EXCLUSIONS = "destination_gateway_exclusions";
     static final String POLICY = "gp-exclude-domains";
     private final Set<Name> excluded = new HashSet<>(), excludedSuffixes = new HashSet<>();
-    private boolean respectGateway;
+    private boolean respectGateway, blockFallback;
+    private InetAddress blockedResolver;
     int skippedExclusions;
     public static final String ACTIVE = "destination_enabled";
     public static final String DOMAINS = "destination_domains", NETWORKS = "destination_networks";
@@ -83,7 +85,12 @@ public final class DestinationRules {
     static native void scheduleExpiry(LibOpenConnect client, long elapsedMs);
 
     boolean needsDns(boolean split) {
-        return split || !exact.isEmpty() || !suffixes.isEmpty();
+        // DNS servers can change on reconnect after the native hook is registered.
+        return blockFallback || split || hasDomainRules();
+    }
+
+    private boolean hasDomainRules() {
+        return !exact.isEmpty() || !suffixes.isEmpty();
     }
 
     String keepaliveResolver(boolean split) {
@@ -161,7 +168,13 @@ public final class DestinationRules {
     }
 
     DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip, boolean respectGateway) {
+        this(domains, ranges, ip, respectGateway, false);
+    }
+
+    DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip, boolean respectGateway,
+                     boolean blockFallback) {
         this(domains, ranges, ip.addr6 != null || ip.netmask6 != null);
+        this.blockFallback = blockFallback;
         if (ip.addr == null || ip.DNS.isEmpty()) throw new IllegalArgumentException();
         this.respectGateway = respectGateway;
         String policy = ip.CSTPOptions.get(POLICY);
@@ -195,6 +208,15 @@ public final class DestinationRules {
             if (ipv6 || dns.getAddress().length == 4) resolvers.add(dns);
         }
         if (resolvers.isEmpty()) throw new IllegalArgumentException();
+        // Some devices race an unconfigured public resolver against the VPN.
+        // Capture its traffic without advertising it as an additional DNS server.
+        if (blockFallback) {
+            IpPrefix fallback = prefix("8.8.8.8");
+            if (!resolvers.contains(fallback.getAddress())) {
+                blockedResolver = fallback.getAddress();
+                networks.add(fallback);
+            }
+        }
         for (IpPrefix subnet : networks)
             if (!ipv6 && subnet.getRawAddress().length == 16) throw new IllegalArgumentException();
     }
@@ -204,7 +226,7 @@ public final class DestinationRules {
     }
 
     DestinationRules refreshed(LibOpenConnect.IPInfo ip, long now) {
-        DestinationRules updated = new DestinationRules(domains, ranges, ip, respectGateway);
+        DestinationRules updated = new DestinationRules(domains, ranges, ip, respectGateway, blockFallback);
         // Server numbers identify positions in the ordered tunnel DNS list.
         if (Arrays.equals(resolvers.toArray(), updated.resolvers.toArray())) updated.history = history;
         // Keep cached addresses routed to expiry. A policy change stops old
@@ -275,7 +297,8 @@ public final class DestinationRules {
             return learned.values().removeIf(until -> until <= now) ? REBUILD : DELIVER;
         }
         boolean splitQuery = !incoming && phone != null;
-        if (!needsDns(splitQuery)) return DELIVER;
+        boolean inspectQuestions = splitQuery || hasDomainRules();
+        if (!inspectQuestions && (incoming || blockedResolver == null)) return DELIVER;
         try {
             boolean v4 = (packet[0] & 0xf0) == 0x40;
             int size = v4 ? 4 : 16;
@@ -283,7 +306,13 @@ public final class DestinationRules {
             int server = incoming ? source : source + size;
             int client = incoming ? source + size : source;
             InetAddress dns = InetAddress.getByAddress(Arrays.copyOfRange(packet, server, server + size));
-            if (!resolvers.contains(dns)) return DELIVER;
+            // Native code selects outbound UDP/53. Never return a synthetic
+            // error here, as that too could beat the outstanding VPN reply.
+            if (!incoming && dns.equals(blockedResolver)) {
+                history.blockedFallback();
+                return DROP;
+            }
+            if (!inspectQuestions || !resolvers.contains(dns)) return DELIVER;
             InetAddress local = InetAddress.getByAddress(Arrays.copyOfRange(packet, client, client + size));
             int port = udp + (incoming ? 2 : 0);
             byte[] wire = Arrays.copyOfRange(packet, udp + 8, packet.length);

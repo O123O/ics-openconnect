@@ -11,6 +11,10 @@ import static org.junit.Assert.*;
 public class DestinationRulesTest {
     static final String DNS = "192.0.2.53", CLIENT = "192.0.2.5", HOST = "203.0.113.25";
     static DestinationRules rules() {
+        return rules(false);
+    }
+
+    static DestinationRules rules(boolean blockFallback) {
         LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
         ip.DNS.add(DNS);
         ip.addr = CLIENT;
@@ -19,7 +23,8 @@ public class DestinationRulesTest {
         ip.splitIncludes.add("172.22.0.0/16");
         ip.splitIncludes.add("192.168.20.0/255.255.255.0");
         ip.splitIncludes.add("203.0.113.0/24");
-        return new DestinationRules("*.example.org, exact.example.net", "198.51.100.2, 2001:db8:1::/48", ip);
+        return new DestinationRules("*.example.org, exact.example.net", "198.51.100.2, 2001:db8:1::/48", ip,
+                false, blockFallback);
     }
 
     @Test public void networksAndValidation() throws Exception {
@@ -301,5 +306,46 @@ public class DestinationRulesTest {
         assertSame(rules.history, rules.refreshed(ip, 1).history);
         java.util.Collections.reverse(ip.DNS);
         assertNotSame(rules.history, rules.refreshed(ip, 2).history);
+    }
+
+    @Test public void fallbackCannotRaceVpnAnswer() throws Exception {
+        String name = "private.example.org";
+        byte[] query = packet(name, false, Type.A);
+        byte[] fallback = query.clone();
+        InetAddress publicDns = InetAddress.getByName("8.8.8.8");
+        System.arraycopy(publicDns.getAddress(), 0, fallback, 16, 4);
+        DestinationRules off = rules();
+        assertFalse(off.covers(publicDns));
+        assertEquals(DestinationRules.DELIVER, off.inspect(fallback, 20, false, 0, null));
+
+        DestinationRules on = rules(true);
+        assertTrue(on.covers(publicDns));
+        assertEquals(DestinationRules.DELIVER, on.inspect(query, 20, false, 0, null));
+        assertEquals(DestinationRules.DROP, on.inspect(fallback, 20, false, 1000, null));
+        assertEquals(DestinationRules.REBUILD, on.inspect(packet(name, true, Type.A), 20, true, 1400, null));
+        assertTrue(on.covers(InetAddress.getByName(HOST)));
+        assertTrue(on.history.snapshot(1500).contains("DROPPED × 1"));
+        on.history.clear();
+        assertEquals("", on.history.snapshot(1500));
+        fallback[19] = 9;
+        assertEquals(DestinationRules.DELIVER, on.inspect(fallback, 20, false, 1600, null));
+    }
+
+    @Test public void configuredResolverTakesPrecedenceAcrossRefresh() throws Exception {
+        LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
+        ip.addr = CLIENT;
+        ip.DNS.add(DNS);
+        byte[] query = packet("a.example.org", false, Type.AAAA);
+        System.arraycopy(InetAddress.getByName("8.8.8.8").getAddress(), 0, query, 16, 4);
+        DestinationRules rules = new DestinationRules("", "", ip, false, true);
+        assertTrue(rules.needsDns(false));
+        assertEquals(DestinationRules.DROP, rules.inspect(query, 20, false, 1, null));
+        ip.DNS.add("8.8.8.8");
+        rules = rules.refreshed(ip, 2);
+        assertTrue(rules.needsDns(false));
+        assertEquals(DestinationRules.DELIVER, rules.inspect(query, 20, false, 3, null));
+        ip.DNS.remove("8.8.8.8");
+        rules = rules.refreshed(ip, 4);
+        assertEquals(DestinationRules.DROP, rules.inspect(query, 20, false, 5, null));
     }
 }

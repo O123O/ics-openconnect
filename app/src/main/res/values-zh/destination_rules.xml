@@ -4,6 +4,8 @@
     <string name="destination_hint">覆盖分流设置。VPN DNS、10.0.0.0/8、网关下发的私有子网和匹配规则的目标通过 VPN，其余 IPv4 流量直连。仅支持 IPv4 的 VPN 会阻止 IPv6。重新连接后生效。</string>
     <string name="destination_split_dns">DNS 分流</string>
     <string name="destination_split_dns_hint">匹配域名使用 VPN DNS，其他 UDP 查询使用手机网络的 DNS。关闭时全部使用 VPN DNS。重新连接后生效。</string>
+    <string name="destination_block_fallback">阻止向 8.8.8.8 发送备用 DNS 查询</string>
+    <string name="destination_block_fallback_hint">VPN DNS 响应较慢时，部分手机会尝试使用此公共解析器。阻止发往 8.8.8.8 的 UDP DNS 查询，除非它是 VPN 下发的 DNS 服务器。发往此 IP 的其他流量将通过 VPN。重新连接后生效。</string>
     <string name="destination_domains">VPN 域名</string>
     <string name="destination_domains_hint">用英文逗号分隔，例如 example.org, *.example.org 分别匹配主域名和子域名。仅根据可见的 VPN DNS UDP 响应更新路由。加密 DNS 可能绕过匹配，共用 IP 的其他网站也会受影响。</string>
     <string name="destination_networks">其他 VPN IP 和子网</string>

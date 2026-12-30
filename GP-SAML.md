@@ -101,6 +101,20 @@ response too large for the tunnel, or a truncated response from the phone
 resolver, returns a lookup error. Existing IP routes and app selection still
 apply regardless of which resolver answered.
 
+### Block fallback DNS to 8.8.8.8
+
+Some phones query 8.8.8.8 when the configured resolvers take too long.
+A public answer can arrive first and leave an internal name cached with no
+address. Enable **Block fallback DNS to 8.8.8.8** under **Destination rules**
+and reconnect if this happens. The switch is off by default.
+
+For apps using the VPN, this routes all traffic to 8.8.8.8 through the tunnel
+and silently drops ordinary unfragmented UDP DNS packets to that address.
+The original VPN lookup can still complete. **DNS activity** shows how many
+packets were dropped. If the VPN supplies 8.8.8.8 as a DNS server, it remains
+usable. This option does not block other public resolvers, TCP DNS or encrypted
+DNS. It adds no probes or timers.
+
 ## Investigate a DNS failure
 
 With destination rules enabled, open **Log → ⋮ → DNS activity** immediately
@@ -111,7 +125,7 @@ order resets the numbering and history.
 
 **VPN 1** is the first configured tunnel resolver. **Phone** indicates
 split DNS on the underlying network. The view covers observed UDP A and AAAA
-requests to VPN DNS and questions sent to phone DNS. It omits names, addresses
+requests to VPN DNS and questions sent to phone DNS. It omits queried names, learned addresses
 and app identities. No additional requests or timers are used.
 
 **NXDOMAIN** means the resolver reported a missing name. **NOERROR (0 answers)**

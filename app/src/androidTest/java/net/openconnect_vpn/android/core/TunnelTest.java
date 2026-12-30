@@ -22,7 +22,7 @@ public class TunnelTest {
     private boolean splitEnabled;
 
     private final class Client extends LibOpenConnect {
-        final DestinationRules rules = rules();
+        final DestinationRules rules = rules(true);
         boolean install() throws Exception {
             android.net.VpnService.Builder b = service.new Builder();
             b.addAllowedApplication(ctx.getPackageName());
@@ -45,6 +45,24 @@ public class TunnelTest {
         }
         public int onProcessAuthForm(AuthForm form) { return 1; }
         public void onProgress(int level, String text) {}
+    }
+
+    private void fallbackLookup() throws Exception {
+        android.net.ConnectivityManager cm = ctx.getSystemService(android.net.ConnectivityManager.class);
+        android.net.Network vpn = cm.getActiveNetwork();
+        assertTrue(cm.getNetworkCapabilities(vpn).hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN));
+        android.net.LinkProperties links = cm.getLinkProperties(vpn);
+        InetAddress fallback = InetAddress.getByName("8.8.8.8");
+        assertFalse(links.getDnsServers().contains(fallback));
+        assertTrue(links.getRoutes().stream().anyMatch(r -> r.getDestination().getPrefixLength() == 32
+                && r.getDestination().contains(fallback)));
+        try (DatagramSocket socket = new DatagramSocket()) {
+            vpn.bindSocket(socket);
+            socket.connect(fallback, 53);
+            assertEquals(CLIENT, socket.getLocalAddress().getHostAddress());
+            byte[] query = dns("gpu.example.org", false, 1);
+            socket.send(new DatagramPacket(query, query.length));
+        }
     }
 
     private void outsideLookup() throws Exception {
@@ -99,6 +117,7 @@ public class TunnelTest {
             FutureTask<Boolean> traffic = new FutureTask<>(() -> {
                 try {
                     Thread.sleep(500);
+                    fallbackLookup();
                     outsideLookup();
                     try (DatagramSocket socket = new DatagramSocket()) {
                         socket.setSoTimeout(5000);
@@ -109,6 +128,7 @@ public class TunnelTest {
                         assertEquals(DNS, reply.getAddress().getHostAddress());
                     }
                     Thread.sleep(300);
+                    fallbackLookup();
                     outsideLookup();
                     try (DatagramSocket socket = new DatagramSocket()) {
                         socket.send(new DatagramPacket(new byte[]{42}, 1, InetAddress.getByName(HOST), 12345));
@@ -123,6 +143,7 @@ public class TunnelTest {
             assertEquals(1, expiryChecks);
             assertEquals(1, replacements);
             String activity = client.rules.history.snapshot(SystemClock.elapsedRealtime());
+            assertTrue(activity.contains("DROPPED × 2"));
             assertTrue(activity.contains("VPN 1 · A · NOERROR"));
             assertEquals(splitEnabled, activity.contains("Phone · A · NOERROR"));
             assertTrue(client.rules.covers(InetAddress.getByName(HOST)));

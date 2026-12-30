@@ -937,7 +937,8 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				if (Build.VERSION.SDK_INT < 33) throw new IllegalArgumentException();
 				destinations = new DestinationRules(getStringPref(DestinationRules.DOMAINS),
 						getStringPref(DestinationRules.NETWORKS), connectionInfo,
-						mPrefs.getBoolean(DestinationRules.EXCLUSIONS, false));
+						mPrefs.getBoolean(DestinationRules.EXCLUSIONS, false),
+						mPrefs.getBoolean(DestinationRules.BLOCK_FALLBACK, false));
 				logExclusions();
 				splitDnsEnabled = mPrefs.getBoolean(DestinationRules.SPLIT_DNS, false);
 			} catch (IllegalArgumentException invalid) {
