@@ -13,7 +13,7 @@ final class DnsHistory {
     static final int EMPTY = -2, TRUNCATED = -3, DROPPED = -4, LOCAL_FAILURE = -5;
     private final long[] start = new long[LIMIT], duration = new long[LIMIT];
     private final int[] server = new int[LIMIT], type = new int[LIMIT], result = new int[LIMIT];
-    private long next, blocked;
+    private long next, blocked, redirected;
     private int count;
 
     synchronized long begin(long now, int resolver, int queryType) {
@@ -35,11 +35,12 @@ final class DnsHistory {
         duration[slot] = now - start[slot];
     }
 
+    synchronized void redirectedFallback() { redirected++; }
     synchronized void blockedFallback() { blocked++; }
 
     synchronized void clear() {
         count = 0;
-        blocked = 0;
+        blocked = redirected = 0;
     }
 
     static int outcome(Message message) {
@@ -61,7 +62,8 @@ final class DnsHistory {
 
     synchronized String snapshot(long now) {
         StringBuilder out = new StringBuilder();
-        if (blocked > 0) out.append("8.8.8.8 · UDP/53 · DROPPED × ").append(blocked).append('\n');
+        if (blocked > 0) out.append("8.8.8.8 · DNS · DROPPED × ").append(blocked).append('\n');
+        if (redirected > 0) out.append("8.8.8.8 · DNS · REDIRECTED × ").append(redirected).append('\n');
         for (long id = next; id > next - count; id--) {
             int i = (int)((id - 1) % LIMIT);
             out.append(Math.max(0, now - start[i]) / 1000).append("s · ");

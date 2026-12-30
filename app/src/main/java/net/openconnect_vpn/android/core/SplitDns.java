@@ -78,12 +78,12 @@ final class SplitDns implements AutoCloseable {
         });
     }
 
-    void resolve(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long now) {
+    boolean resolve(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long now) {
         long event = history.begin(now, 0, question.getQuestion().getType());
         // Backpressure drops the datagram. Never fall back to the corporate resolver.
         if (!slots.tryAcquire()) {
             history.finish(event, now, DnsHistory.DROPPED);
-            return;
+            return false;
         }
         if (!handler.post(() -> {
             // The initial network callback may still be in flight at tunnel startup.
@@ -92,7 +92,9 @@ final class SplitDns implements AutoCloseable {
         })) {
             slots.release();
             history.finish(event, now, DnsHistory.DROPPED);
+            return false;
         }
+        return true;
     }
 
     private void start(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history, long event) {

@@ -48,7 +48,12 @@ Only use this mode when the VPN administrator permits split tunneling.
 The client matches outgoing UDP DNS queries to replies from the configured
 VPN resolvers, follows CNAMEs and adds A or AAAA routes before delivering
 the answer. If a VPN alias expires while its address lookup is in flight,
-the app drops the late answer so Android can retry. It replaces the Android TUN interface when routes change while
+the app drops the late answer. With Split DNS enabled, the app also suppresses
+phone DNS retries for an expired alias until 30 seconds after the last VPN
+query for that alias. A fresh CNAME can renew the alias sooner. This privacy
+window does not extend IP route lifetimes.
+
+The app replaces the Android TUN interface when routes change while
 keeping the authenticated GlobalProtect connection. Applications can see
 network changes. Learned addresses expire according to TTL (1 second to
 24 hours). The client groups removals into 15-second intervals and schedules
@@ -101,6 +106,33 @@ response too large for the tunnel, or a truncated response from the phone
 resolver, returns a lookup error. Existing IP routes and app selection still
 apply regardless of which resolver answered.
 
+### Virtual DNS
+
+Enable **Virtual DNS** under **Destination rules → Route selected destinations**
+and reconnect. It defaults to off per profile. Android sees one local address
+per VPN resolver so it can still retry another server. The app translates
+these addresses inside the tunnel. It adds no polling, background probes
+or DNS answer cache.
+
+Some phones race a public DNS request to 8.8.8.8 against a slow VPN lookup.
+Virtual DNS routes that IP through the VPN and intercepts ordinary DNS
+requests to it. If the gateway already supplies 8.8.8.8, the app treats it
+as a regular VPN resolver. Traffic to other public IPs still follows your
+destination rules.
+
+- Leave **Block fallback DNS to 8.8.8.8** off to redirect fallback requests.
+  With **Split DNS** on, matching UDP questions use VPN DNS and other UDP
+  questions use phone DNS. With it off, all these questions use VPN DNS.
+- Fallback requests that need a VPN resolver use the first IPv4 resolver.
+  If none is available, the app drops requests to 8.8.8.8.
+- TCP on port 53 goes to VPN DNS, including retries after truncated VPN
+  responses. TCP answers cannot add dynamic IP routes. Use explicit subnets
+  for destinations that must always use the VPN.
+
+This feature handles unfragmented DNS on port 53 with standard IP headers.
+It does not intercept encrypted DNS or other fallback addresses. **DNS
+activity** shows counts of redirected or blocked fallback packets.
+
 ### Block fallback DNS to 8.8.8.8
 
 Some phones query 8.8.8.8 when the configured resolvers take too long.
@@ -112,8 +144,9 @@ For apps using the VPN, this routes all traffic to 8.8.8.8 through the tunnel
 and silently drops ordinary unfragmented UDP DNS packets to that address.
 The original VPN lookup can still complete. **DNS activity** shows how many
 packets were dropped. If the VPN supplies 8.8.8.8 as a DNS server, it remains
-usable. This option does not block other public resolvers, TCP DNS or encrypted
-DNS. It adds no probes or timers.
+usable. With **Virtual DNS** enabled, blocking takes priority over redirecting
+and also covers TCP port 53. This option does not block other public resolvers
+or encrypted DNS. It adds no probes or timers.
 
 ## Investigate a DNS failure
 
@@ -125,7 +158,8 @@ order resets the numbering and history.
 
 **VPN 1** is the first configured tunnel resolver. **Phone** indicates
 split DNS on the underlying network. The view covers observed UDP A and AAAA
-requests to VPN DNS and questions sent to phone DNS. It omits queried names, learned addresses
+requests to VPN DNS, other standard UDP query types when Virtual DNS is
+enabled, and questions sent to phone DNS. It omits queried names, learned addresses
 and app identities. No additional requests or timers are used.
 
 **NXDOMAIN** means the resolver reported a missing name. **NOERROR (0 answers)**
@@ -181,7 +215,8 @@ make -C external -j8 ARCH_LIST="arm64 x86_64" NDK="$ANDROID_HOME/ndk/27.2.124790
 ./gradlew assembleDebug assembleDebugAndroidTest assembleRelease
 ```
 
-The native build applies `external/gp-saml.patch` automatically. Gradle
+The native build applies `external/gp-saml.patch` automatically. Rebuild the
+native libraries when updating from a version without Virtual DNS. Gradle
 alone does not build the shared libraries. Debug output is in
 `app/build/outputs/apk/debug/`. Without a local signing configuration,
 `app/build/outputs/apk/release/app-release-unsigned.apk` must be signed
@@ -216,8 +251,10 @@ a packet to the newly routed address.
     trap 'adb shell appops set net.openconnect_vpn.android.gpsaml ACTIVATE_VPN default' EXIT
     adb shell appops set net.openconnect_vpn.android.gpsaml ACTIVATE_VPN allow
     python3 misc/test-saml.py --routes
+    python3 misc/test-saml.py --virtual-dns
     # Requires working network DNS for example.com on the emulator.
     python3 misc/test-saml.py --split-dns
+    python3 misc/test-saml.py --virtual-dns --split-dns
 )
 ```
 

@@ -938,7 +938,8 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				destinations = new DestinationRules(getStringPref(DestinationRules.DOMAINS),
 						getStringPref(DestinationRules.NETWORKS), connectionInfo,
 						mPrefs.getBoolean(DestinationRules.EXCLUSIONS, false),
-						mPrefs.getBoolean(DestinationRules.BLOCK_FALLBACK, false));
+						mPrefs.getBoolean(DestinationRules.BLOCK_FALLBACK, false),
+						mPrefs.getBoolean(DestinationRules.VIRTUAL_DNS, false));
 				logExclusions();
 				splitDnsEnabled = mPrefs.getBoolean(DestinationRules.SPLIT_DNS, false);
 			} catch (IllegalArgumentException invalid) {
@@ -983,7 +984,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 					phoneDns = new SplitDns(mContext);
 					phoneDns.attach(tunnel, tunnelMtu);
 				}
-				if (destinations.needsDns(splitDnsEnabled)) DestinationRules.watchDns(mOC);
+				destinations.startWatching(mOC, splitDnsEnabled);
 			}
 			while (true) {
 				if (mOC.mainloop(automatic ? GpRetryWindow.SECONDS : -1, LibOpenConnect.RECONNECT_INTERVAL_MIN) < 0) {

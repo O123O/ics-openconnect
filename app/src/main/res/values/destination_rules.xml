@@ -3,9 +3,11 @@
     <string name="destination_enable">Route selected destinations</string>
     <string name="destination_hint">Overrides split tunnel settings. VPN DNS, 10.0.0.0/8, advertised private subnets and your rules use the VPN. Other IPv4 traffic goes directly. IPv6 stays blocked on IPv4-only VPNs. Reconnect to apply.</string>
     <string name="destination_split_dns">Split DNS</string>
-    <string name="destination_split_dns_hint">Use VPN DNS for matching domains and phone DNS for other UDP lookups. Off uses VPN DNS for all. Reconnect to apply.</string>
+    <string name="destination_split_dns_hint"><b>On is recommended</b> if you’ve listed all private domains. Matching UDP lookups use VPN DNS. Others use phone DNS. Leave off to use VPN DNS for all. Reconnect to apply.</string>
+    <string name="destination_virtual_dns">Virtual DNS</string>
+    <string name="destination_virtual_dns_hint"><b>On is recommended.</b> Android uses local DNS addresses. UDP fallback queries sent to 8.8.8.8 follow your Split DNS rules. TCP DNS and other traffic to that IP use the VPN. Reconnect to apply.</string>
     <string name="destination_block_fallback">Block fallback DNS to 8.8.8.8</string>
-    <string name="destination_block_fallback_hint">Some phones try this public resolver when VPN DNS is slow. Block UDP DNS to 8.8.8.8 unless supplied by the VPN. Other traffic to this IP uses the VPN. Reconnect to apply.</string>
+    <string name="destination_block_fallback_hint"><b>Off is recommended</b> so Virtual DNS can redirect fallback queries. On blocks UDP DNS to 8.8.8.8, plus TCP DNS with Virtual DNS. Other traffic to this IP uses the VPN. VPN-provided DNS stays available. Reconnect to apply.</string>
     <string name="destination_domains">VPN domains</string>
     <string name="destination_domains_hint">Separate names with commas. Use example.org, *.example.org for both the domain and its subdomains. Only visible UDP replies from VPN DNS update routes. Encrypted DNS can bypass matching. Shared IPs affect other sites too.</string>
     <string name="destination_networks">Additional VPN IPs and subnets</string>

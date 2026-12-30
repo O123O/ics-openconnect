@@ -33,6 +33,9 @@
         <SwitchPreference android:key="destination_split_dns" android:title="@string/destination_split_dns"
             android:summary="@string/destination_split_dns_hint" android:dependency="destination_enabled"
             android:defaultValue="false" />
+        <SwitchPreference android:key="destination_virtual_dns" android:title="@string/destination_virtual_dns"
+            android:summary="@string/destination_virtual_dns_hint" android:dependency="destination_enabled"
+            android:defaultValue="false" />
         <SwitchPreference android:key="destination_block_fallback" android:title="@string/destination_block_fallback"
             android:summary="@string/destination_block_fallback_hint" android:dependency="destination_enabled"
             android:defaultValue="false" />

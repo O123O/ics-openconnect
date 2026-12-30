@@ -10,8 +10,8 @@ android {
         minSdk 23
         targetSdk 37
 
-        versionCode 1126
-        versionName "1.12.6-gp-saml"
+        versionCode 1127
+        versionName "1.12.7-gp-saml"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
     if (file("release.properties").exists()) {

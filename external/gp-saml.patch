@@ -97,7 +97,7 @@
  	SET_STRING_END();
  	return ret;
  }
-@@ -1641,3 +1689,123 @@
+@@ -1641,3 +1689,140 @@
  
  	return ret;
  }
@@ -174,10 +174,10 @@
 +		gpst_android_set_retry_check(ctx->vpninfo, android_retry_allowed);
 +}
 +
-+typedef int (*dns_cb)(void *, const unsigned char *, int, int, int);
-+extern void android_set_dns_callback(struct openconnect_info *, dns_cb);
++typedef int (*dns_cb)(void *, unsigned char *, int, int, int, int);
++extern void android_set_dns_callback(struct openconnect_info *, dns_cb, int);
 +
-+static int android_dns(void *privdata, const unsigned char *data, int len, int offset, int incoming)
++static int android_dns(void *privdata, unsigned char *data, int len, int offset, int incoming, int header_len)
 +{
 +	struct libctx *ctx = privdata;
 +	JNIEnv *env = ctx->jenv;
@@ -199,6 +199,15 @@
 +			goto done;
 +	}
 +	ok = (*env)->CallIntMethod(env, ctx->jobj, mid, packet, offset, (jboolean)incoming);
++	if ((*env)->ExceptionCheck(env))
++		ok = 0;
++	/* Virtual DNS can translate the peer address and transport checksum.
++	 * The length and DNS payload are never changed. */
++	if (ok == 1 && header_len) {
++		(*env)->GetByteArrayRegion(env, packet, 0, header_len, (jbyte *)data);
++		if ((*env)->ExceptionCheck(env))
++			ok = 0;
++	}
 +done:
 +	(*env)->PopLocalFrame(env, NULL);
 +	return ok;
@@ -209,7 +218,15 @@
 +{
 +	struct libctx *ctx = getctx(env, client);
 +	if (ctx)
-+		android_set_dns_callback(ctx->vpninfo, android_dns);
++		android_set_dns_callback(ctx->vpninfo, android_dns, 0);
++}
++
++JNIEXPORT void JNICALL Java_net_openconnect_1vpn_android_core_DestinationRules_watchVirtualDns(
++	JNIEnv *env, jclass cls, jobject client)
++{
++	struct libctx *ctx = getctx(env, client);
++	if (ctx)
++		android_set_dns_callback(ctx->vpninfo, android_dns, 1);
 +}
 +
 +extern void android_dns_deadline(struct openconnect_info *, int64_t);
@@ -945,12 +962,13 @@
  
  #define REDIR_TYPE_NONE		0
  #define REDIR_TYPE_NEWHOST	1
-@@ -643,6 +644,10 @@
+@@ -643,6 +644,11 @@
  
  	int disable_ipv6;
  	int reconnect_timeout;
 +	int (*android_retry_allowed)(void *);
-+	int (*android_dns)(void *, const unsigned char *, int, int, int);
++	int (*android_dns)(void *, unsigned char *, int, int, int, int);
++	int android_virtual_dns;
 +	int64_t android_dns_next;
 +	struct pkt *android_dns_retry;
  	int reconnect_interval;
@@ -1004,14 +1022,15 @@
  #include <stdlib.h>
  #include <string.h>
  
-@@ -45,6 +46,51 @@
+@@ -45,6 +46,62 @@
  	return 0;
  }
  
 +void android_set_dns_callback(struct openconnect_info *vpninfo,
-+			      int (*cb)(void *, const unsigned char *, int, int, int))
++			      int (*cb)(void *, unsigned char *, int, int, int, int), int virtual_dns)
 +{
 +	vpninfo->android_dns = cb;
++	vpninfo->android_virtual_dns = virtual_dns;
 +}
 +
 +/* Android elapsedRealtime() and CLOCK_BOOTTIME include suspend time.
@@ -1028,41 +1047,51 @@
 +	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 +}
 +
-+/* Only unfragmented UDP DNS crosses JNI. Apply routes on this same VPN
-+ * thread before delivering an answer to Android's resolver. */
++/* Inspect ordinary UDP DNS, plus TCP/53 for virtual resolver addresses.
++ * Only fixed transport headers and unfragmented packets are translated. */
 +static int inspect_dns(struct openconnect_info *vpninfo, struct pkt *pkt, int incoming)
 +{
-+	const unsigned char *p = pkt->data;
-+	int off;
++	unsigned char *p = pkt->data;
++	int off, proto, header_len;
 +
 +	if (pkt->len < 20)
 +		return 1;
 +	if ((p[0] >> 4) == 4) {
 +		off = (p[0] & 15) * 4;
-+		if (off < 20 || p[9] != 17 || (load_be16(p + 6) & 0x3fff) ||
-+		    load_be16(p + 2) != pkt->len)
++		if (off < 20 || (load_be16(p + 6) & 0x3fff) || load_be16(p + 2) != pkt->len)
 +			return 1;
-+	} else if ((p[0] >> 4) == 6 && p[6] == 17 && load_be16(p + 4) + 40 == pkt->len) {
++		proto = p[9];
++	} else if ((p[0] >> 4) == 6 && load_be16(p + 4) + 40 == pkt->len) {
 +		off = 40;
++		proto = p[6];
 +	} else {
 +		return 1;
 +	}
-+	if (pkt->len < off + 20 || load_be16(p + off + (incoming ? 0 : 2)) != 53 ||
-+	    load_be16(p + off + 4) != pkt->len - off)
++	if (proto == 17)
++		header_len = off + 8;
++	else if (proto == 6 && vpninfo->android_virtual_dns)
++		header_len = off + 20;
++	else
 +		return 1;
-+	return vpninfo->android_dns(vpninfo->cbdata, p, pkt->len, off, incoming);
++	if (pkt->len < header_len || load_be16(p + off + (incoming ? 0 : 2)) != 53)
++		return 1;
++	if (proto == 17 && (load_be16(p + off + 4) != pkt->len - off ||
++			    (!vpninfo->android_virtual_dns && pkt->len < off + 20)))
++		return 1;
++	return vpninfo->android_dns(vpninfo->cbdata, p, pkt->len, off, incoming,
++				    vpninfo->android_virtual_dns ? header_len : 0);
 +}
 +
  /* This is here because it's generic and hence can't live in either of the
     tun*.c files for specific platforms */
  int tun_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable, int did_work)
-@@ -52,8 +98,20 @@
+@@ -52,8 +109,20 @@
  	struct pkt *this;
  	int work_done = 0;
  
 +	if (vpninfo->android_dns_next && android_now_ms() >= vpninfo->android_dns_next) {
 +		vpninfo->android_dns_next = 0;
-+		if (!vpninfo->android_dns(vpninfo->cbdata, NULL, 0, 0, 0))
++		if (!vpninfo->android_dns(vpninfo->cbdata, NULL, 0, 0, 0, 0))
 +			goto route_error;
 +	}
 +
@@ -1077,7 +1106,7 @@
  		while (1) {
  			int len = vpninfo->ip_info.mtu;
  
-@@ -69,6 +127,20 @@
+@@ -69,6 +138,20 @@
  			if (os_read_tun(vpninfo, out_pkt))
  				break;
  
@@ -1098,7 +1127,7 @@
  			vpninfo->stats.tx_pkts++;
  			vpninfo->stats.tx_bytes += out_pkt->len;
  			work_done = 1;
-@@ -90,7 +162,22 @@
+@@ -90,7 +173,22 @@
  
  		unmonitor_write_fd(vpninfo, tun);
  
@@ -1121,7 +1150,7 @@
  			requeue_packet(&vpninfo->incoming_queue, this);
  			break;
  		}
-@@ -100,8 +187,18 @@
+@@ -100,8 +198,18 @@
  
  		free_pkt(vpninfo, this);
  	}
@@ -1140,7 +1169,7 @@
  }
  
  static int setup_tun_device(struct openconnect_info *vpninfo)
-@@ -231,6 +328,7 @@
+@@ -231,6 +339,7 @@
  		if (!tun_is_up(vpninfo)) {
  			struct pkt *this;
  			/* no tun yet; clear any queued packets */

@@ -15,6 +15,10 @@ public class DestinationRulesTest {
     }
 
     static DestinationRules rules(boolean blockFallback) {
+        return rules(blockFallback, false);
+    }
+
+    static DestinationRules rules(boolean blockFallback, boolean virtualDns) {
         LibOpenConnect.IPInfo ip = new LibOpenConnect.IPInfo();
         ip.DNS.add(DNS);
         ip.addr = CLIENT;
@@ -24,7 +28,7 @@ public class DestinationRulesTest {
         ip.splitIncludes.add("192.168.20.0/255.255.255.0");
         ip.splitIncludes.add("203.0.113.0/24");
         return new DestinationRules("*.example.org, exact.example.net", "198.51.100.2, 2001:db8:1::/48", ip,
-                false, blockFallback);
+                false, blockFallback, virtualDns);
     }
 
     @Test public void networksAndValidation() throws Exception {

@@ -122,15 +122,22 @@ public class AppRoutingTest {
             item("Split DNS").click();
             UiObject2 list = device.findObject(By.res("android", "list"));
             list.scroll(androidx.test.uiautomator.Direction.DOWN, 0.35f);
+            assertFalse(profile.mPrefs.getBoolean(DestinationRules.VIRTUAL_DNS, true));
+            device.wait(Until.findObject(By.text("Virtual DNS")), 4000).click();
             assertFalse(profile.mPrefs.getBoolean(DestinationRules.EXCLUSIONS, true));
             item("Respect gateway domain exclusions").click();
             item("VPN domains").click();
             assertTrue(profile.mPrefs.getBoolean(DestinationRules.EXCLUSIONS, false));
             assertTrue(profile.mPrefs.getBoolean(DestinationRules.SPLIT_DNS, false));
+            assertTrue(profile.mPrefs.getBoolean(DestinationRules.VIRTUAL_DNS, false));
+            assertFalse(profile.mPrefs.getBoolean(DestinationRules.BLOCK_FALLBACK, true));
             UiObject2 domain = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 3000);
             domain.setText("*.example.org, example.org");
             device.findObject(By.res("android", "button1")).click();
-            item("*.example.org");
+            // The editor itself contains the text until the dialog closes.
+            assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")), 4000));
+            inst.waitForIdleSync();
+            item("*.example.org, example.org");
             assertEquals("*.example.org, example.org", profile.mPrefs.getString(DestinationRules.DOMAINS, ""));
             list.scroll(androidx.test.uiautomator.Direction.DOWN, 0.65f);
             device.waitForIdle();

@@ -31,12 +31,14 @@ import java.util.Set;
 /** VPN-thread state. Never persist DNS questions or learned addresses. Android 13+. */
 public final class DestinationRules {
     public static final String SPLIT_DNS = "destination_split_dns";
+    public static final String VIRTUAL_DNS = "destination_virtual_dns";
     public static final String BLOCK_FALLBACK = "destination_block_fallback";
     public static final String EXCLUSIONS = "destination_gateway_exclusions";
     static final String POLICY = "gp-exclude-domains";
     private final Set<Name> excluded = new HashSet<>(), excludedSuffixes = new HashSet<>();
     private boolean respectGateway, blockFallback;
-    private InetAddress blockedResolver;
+    private InetAddress fallbackResolver;
+    private VirtualDns virtual;
     int skippedExclusions;
     public static final String ACTIVE = "destination_enabled";
     public static final String DOMAINS = "destination_domains", NETWORKS = "destination_networks";
@@ -58,7 +60,9 @@ public final class DestinationRules {
         final long until;
         final Alias alias;
         final long event;
-        Query(long now, Alias alias, long event) {
+        final InetAddress endpoint;
+        Query(long now, Alias alias, long event, InetAddress endpoint) {
+            this.endpoint = endpoint;
             this.event = event;
             this.until = now + 30000;
             this.alias = alias;
@@ -69,10 +73,15 @@ public final class DestinationRules {
     private static final class Alias {
         final long expiry;
         final long routeExpiry;
-        Alias(long expiry, long routeExpiry) {
+        // A reply can be rejected after its packet mapping is consumed. Keep
+        // retry privacy independent of reply order and route installation.
+        long retryUntil;
+        Alias(long expiry, long routeExpiry, long retryUntil) {
             this.expiry = expiry;
             this.routeExpiry = routeExpiry;
+            this.retryUntil = retryUntil;
         }
+        boolean expired(long now) { return expiry <= now && retryUntil <= now; }
     }
     private final Map<Name,Alias> targets = new LinkedHashMap<>();
     private final boolean ipv6;
@@ -82,11 +91,18 @@ public final class DestinationRules {
     static final class CapacityExceeded extends RuntimeException {}
 
     static native void watchDns(LibOpenConnect client);
+    private static native void watchVirtualDns(LibOpenConnect client);
+
+    void startWatching(LibOpenConnect client, boolean split) {
+        if (virtual != null) watchVirtualDns(client);
+        else if (needsDns(split)) watchDns(client);
+    }
+
     static native void scheduleExpiry(LibOpenConnect client, long elapsedMs);
 
     boolean needsDns(boolean split) {
         // DNS servers can change on reconnect after the native hook is registered.
-        return blockFallback || split || hasDomainRules();
+        return virtual != null || blockFallback || split || hasDomainRules();
     }
 
     private boolean hasDomainRules() {
@@ -173,6 +189,16 @@ public final class DestinationRules {
 
     DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip, boolean respectGateway,
                      boolean blockFallback) {
+        this(domains, ranges, ip, respectGateway, blockFallback, false);
+    }
+
+    DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip, boolean respectGateway,
+                     boolean blockFallback, boolean virtualDns) {
+        this(domains, ranges, ip, respectGateway, blockFallback, virtualDns, null);
+    }
+
+    private DestinationRules(String domains, String ranges, LibOpenConnect.IPInfo ip, boolean respectGateway,
+                     boolean blockFallback, boolean virtualDns, VirtualDns previous) {
         this(domains, ranges, ip.addr6 != null || ip.netmask6 != null);
         this.blockFallback = blockFallback;
         if (ip.addr == null || ip.DNS.isEmpty()) throw new IllegalArgumentException();
@@ -205,17 +231,24 @@ public final class DestinationRules {
         }
         for (String server : ip.DNS) {
             InetAddress dns = InetAddresses.parseNumericAddress(server.trim());
+            if (dns.isAnyLocalAddress() || dns.isLoopbackAddress() || dns.isMulticastAddress()) continue;
             if (ipv6 || dns.getAddress().length == 4) resolvers.add(dns);
         }
         if (resolvers.isEmpty()) throw new IllegalArgumentException();
         // Some devices race an unconfigured public resolver against the VPN.
         // Capture its traffic without advertising it as an additional DNS server.
-        if (blockFallback) {
+        if (blockFallback || virtualDns) {
             IpPrefix fallback = prefix("8.8.8.8");
             if (!resolvers.contains(fallback.getAddress())) {
-                blockedResolver = fallback.getAddress();
+                fallbackResolver = fallback.getAddress();
                 networks.add(fallback);
             }
+        }
+        if (virtualDns) {
+            InetAddress local4 = InetAddresses.parseNumericAddress(ip.addr);
+            String v6 = ip.netmask6 != null && ip.netmask6.contains("/") ? ip.netmask6 : ip.addr6;
+            InetAddress local6 = v6 == null ? null : InetAddresses.parseNumericAddress(v6.split("/")[0]);
+            virtual = VirtualDns.configure(resolvers, local4, local6, this::covers, previous);
         }
         for (IpPrefix subnet : networks)
             if (!ipv6 && subnet.getRawAddress().length == 16) throw new IllegalArgumentException();
@@ -226,16 +259,22 @@ public final class DestinationRules {
     }
 
     DestinationRules refreshed(LibOpenConnect.IPInfo ip, long now) {
-        DestinationRules updated = new DestinationRules(domains, ranges, ip, respectGateway, blockFallback);
+        DestinationRules updated = new DestinationRules(domains, ranges, ip, respectGateway,
+                blockFallback, virtual != null, virtual);
         // Server numbers identify positions in the ordered tunnel DNS list.
         if (Arrays.equals(resolvers.toArray(), updated.resolvers.toArray())) updated.history = history;
         // Keep cached addresses routed to expiry. A policy change stops old
         // aliases from extending those routes, but their DNS stays private.
         boolean changed = !excluded.equals(updated.excluded) || !excludedSuffixes.equals(updated.excludedSuffixes);
+        if (!changed && virtual != null && virtual == updated.virtual) {
+            pending.forEach((key, query) -> {
+                if (query.until > now) updated.pending.put(key, query);
+            });
+        }
         for (Map.Entry<Name,Alias> entry : targets.entrySet()) {
             Alias alias = entry.getValue();
-            if (alias.expiry > now)
-                updated.targets.put(entry.getKey(), changed ? new Alias(alias.expiry, 0) : alias);
+            if (!alias.expired(now))
+                updated.targets.put(entry.getKey(), changed ? new Alias(alias.expiry, 0, alias.retryUntil) : alias);
         }
         for (Map.Entry<InetAddress,Long> entry : learned.entrySet()) {
             InetAddress addr = entry.getKey();
@@ -249,15 +288,17 @@ public final class DestinationRules {
     void apply(VpnService.Builder builder) {
         for (IpPrefix subnet : networks) builder.addRoute(subnet);
         for (InetAddress dns : resolvers) {
-            builder.addDnsServer(dns);
+            if (virtual == null) builder.addDnsServer(dns);
             builder.addRoute(dns, dns.getAddress().length * 8);
         }
+        if (virtual != null) virtual.apply(builder);
         for (InetAddress addr : learned.keySet()) builder.addRoute(addr, addr.getAddress().length * 8);
     }
 
     boolean covers(InetAddress address) {
         for (IpPrefix range : networks) if (range.contains(address)) return true;
-        return resolvers.contains(address) || learned.containsKey(address);
+        return resolvers.contains(address) || learned.containsKey(address)
+                || (virtual != null && virtual.contains(address));
     }
 
     boolean allowsSearchSuffix(String suffix) {
@@ -285,56 +326,81 @@ public final class DestinationRules {
         return false;
     }
 
-    // Native code bounds-checks IP and UDP headers and skips fragmented packets.
+    // Native code checks IP and transport lengths and skips fragmented packets.
     boolean observe(byte[] packet, int udp, boolean incoming, long now) {
         return inspect(packet, udp, incoming, now, null) == REBUILD;
     }
 
-    int inspect(byte[] packet, int udp, boolean incoming, long now, SplitDns phone) {
+    int inspect(byte[] packet, int transport, boolean incoming, long now, SplitDns phone) {
         if (packet == null) {
-            targets.values().removeIf(alias -> alias.expiry <= now);
+            targets.values().removeIf(alias -> alias.expired(now));
             pending.values().removeIf(query -> query.until <= now);
             return learned.values().removeIf(until -> until <= now) ? REBUILD : DELIVER;
         }
         boolean splitQuery = !incoming && phone != null;
-        boolean inspectQuestions = splitQuery || hasDomainRules();
-        if (!inspectQuestions && (incoming || blockedResolver == null)) return DELIVER;
+        boolean inspectQuestions = virtual != null || splitQuery || hasDomainRules();
+        if (!inspectQuestions && (incoming || fallbackResolver == null)) return DELIVER;
+        boolean dropInvalid = splitQuery || virtual != null;
+        boolean fallback = false, redirected = false;
         try {
             boolean v4 = (packet[0] & 0xf0) == 0x40;
             int size = v4 ? 4 : 16;
             int source = v4 ? 12 : 8;
             int server = incoming ? source : source + size;
             int client = incoming ? source + size : source;
-            InetAddress dns = InetAddress.getByAddress(Arrays.copyOfRange(packet, server, server + size));
-            // Native code selects outbound UDP/53. Never return a synthetic
-            // error here, as that too could beat the outstanding VPN reply.
-            if (!incoming && dns.equals(blockedResolver)) {
-                history.blockedFallback();
+            InetAddress endpoint = InetAddress.getByAddress(Arrays.copyOfRange(packet, server, server + size));
+            InetAddress dns = endpoint;
+            boolean tcp = packet[v4 ? 9 : 6] == 6;
+            // A virtual peer is only valid as the restored source of a reply
+            // from an actual configured resolver.
+            if (incoming && virtual != null && (virtual.contains(endpoint) || endpoint.equals(fallbackResolver)))
                 return DROP;
+            fallback = !incoming && endpoint.equals(fallbackResolver);
+            if (fallback) {
+                if (blockFallback || virtual == null || virtual.primaryV4() == null) return DROP;
+                dns = virtual.primaryV4();
+            } else if (!incoming && virtual != null) {
+                dns = virtual.upstream(endpoint);
             }
             if (!inspectQuestions || !resolvers.contains(dns)) return DELIVER;
             InetAddress local = InetAddress.getByAddress(Arrays.copyOfRange(packet, client, client + size));
+            if (tcp) {
+                if (virtual == null) return DELIVER;
+                int action = virtual.tcp(packet, transport, incoming, now, local, endpoint, dns);
+                redirected = action == DELIVER;
+                return action;
+            }
+            int udp = transport;
             int port = udp + (incoming ? 2 : 0);
             byte[] wire = Arrays.copyOfRange(packet, udp + 8, packet.length);
             Message msg = new Message(wire);
             if (msg.getHeader().getFlag(Flags.QR) != incoming
                     || msg.getHeader().getCount(Section.QUESTION) != 1
-                    || msg.getHeader().getOpcode() != 0) return splitQuery ? DROP : DELIVER;
+                    || msg.getHeader().getOpcode() != 0) return dropInvalid ? DROP : DELIVER;
             Record q = msg.getQuestion();
+            if (q == null) return dropInvalid ? DROP : DELIVER;
             boolean failed = msg.getHeader().getFlag(Flags.TC) || msg.getRcode() != 0;
-            if (!incoming && failed) return splitQuery ? DROP : DELIVER;
+            if (!incoming && failed) return dropInvalid ? DROP : DELIVER;
             Alias alias = incoming ? null : liveAlias(q.getName(), now);
             boolean direct = matches(q.getName(), exact, suffixes);
-            if (q.getDClass() != DClass.IN) return splitQuery ? DROP : DELIVER;
+            if (q.getDClass() != DClass.IN) return dropInvalid ? DROP : DELIVER;
             if (splitQuery && !direct && alias == null) {
-                phone.resolve(packet, udp, msg, wire, history, now);
+                Alias expired = targets.get(q.getName());
+                if (expired != null && expired.retryUntil > now) return DROP;
+                redirected = phone.resolve(packet, udp, msg, wire, history, now);
                 return DROP;
             }
-            if (q.getType() != Type.A && q.getType() != Type.AAAA) return DELIVER;
+            boolean address = q.getType() == Type.A || q.getType() == Type.AAAA;
+            if (virtual == null && !address) return DELIVER;
             String key = dns.getHostAddress() + "/" + local.getHostAddress() + "/" + packet[port] + "/"
                     + packet[port + 1] + "/" + msg.getHeader().getID() + "/" + q.getType()
                     + "/" + q.getName().canonicalize();
             if (!incoming) {
+                // A direct query and a translated one can share a UDP socket.
+                // Do not steal the first request's reply on a wire-key collision.
+                Query previous = pending.get(key);
+                if (previous != null && previous.until > now && !endpoint.equals(previous.endpoint))
+                    return DROP;
                 long event = history.begin(now, resolverNumber(dns), q.getType());
                 if (pending.size() >= 512 && !pending.containsKey(key)) {
                     pending.values().removeIf(query -> query.until <= now);
@@ -343,16 +409,23 @@ public final class DestinationRules {
                         return DROP;
                     }
                 }
-                // Remember how every VPN A/AAAA request was classified, including
-                // ordinary lookups when split DNS is off. An expired alias must
-                // never turn a pending VPN lookup into an ordinary one.
-                pending.put(key, new Query(now, alias, event));
+                // Preserve the original endpoint and alias policy until the reply.
+                // An expired alias must not reclassify a pending VPN lookup.
+                Query query = new Query(now, alias, event, endpoint);
+                pending.put(key, query);
+                if (splitQuery && !direct && alias != null && alias.expiry < query.until)
+                    alias.retryUntil = query.until;
+                if (!endpoint.equals(dns)) VirtualDns.translate(packet, udp, false, false, dns);
+                redirected = true;
                 return DELIVER;
             }
             Query request = pending.remove(key);
             if (request != null) history.finish(request.event, now, DnsHistory.outcome(msg));
-            if (failed) return DELIVER;
+            if (failed && virtual == null) return DELIVER;
             if (request == null || request.until <= now) return DROP;
+            if (!request.endpoint.equals(dns))
+                VirtualDns.translate(packet, udp, true, false, request.endpoint);
+            if (failed || !address) return DELIVER;
             alias = request.alias;
             if (!direct) {
                 if (alias == null) return DELIVER;
@@ -363,7 +436,12 @@ public final class DestinationRules {
                     direct ? now + 86400000L : alias.routeExpiry)
                     ? REBUILD : DELIVER;
         } catch (IOException | IllegalArgumentException ignored) {
-            return splitQuery ? DROP : DELIVER;
+            return dropInvalid ? DROP : DELIVER;
+        } finally {
+            if (fallback) {
+                if (redirected) history.redirectedFallback();
+                else history.blockedFallback();
+            }
         }
     }
 
@@ -388,13 +466,14 @@ public final class DestinationRules {
             deadline = Math.min(deadline, now + 1000L * Math.max(1, alias.getTTL()));
             routeDeadline = Math.min(routeDeadline, deadline);
             Alias previous = targets.get(next);
-            hops.put(next, previous == null ? new Alias(deadline, routeDeadline)
-                    : new Alias(Math.max(deadline, previous.expiry), Math.max(routeDeadline, previous.routeExpiry)));
+            hops.put(next, previous == null ? new Alias(deadline, routeDeadline, 0)
+                    : new Alias(Math.max(deadline, previous.expiry), Math.max(routeDeadline, previous.routeExpiry),
+                            previous.retryUntil));
             owner = next;
         }
         if (!hops.isEmpty()) {
             if (targets.size() + hops.size() > 512) {
-                targets.values().removeIf(alias -> alias.expiry <= now);
+                targets.values().removeIf(alias -> alias.expired(now));
                 int count = targets.size();
                 for (Name name : hops.keySet()) if (!targets.containsKey(name)) count++;
                 if (count > 512) throw new CapacityExceeded();

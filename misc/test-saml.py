@@ -9,12 +9,55 @@ if not serial.startswith("emulator-"):
 adb = ["adb", "-s", serial]
 events = []
 split_dns = "--split-dns" in sys.argv
-routes = "--routes" in sys.argv or split_dns
+virtual_dns = "--virtual-dns" in sys.argv
+routes = "--routes" in sys.argv or split_dns or virtual_dns
+
+def checksum(data):
+    if len(data) % 2:
+        data += bytes(1)
+    total = sum(struct.unpack(f"!{len(data)//2}H", data))
+    while total >> 16:
+        total = (total & 65535) + (total >> 16)
+    return struct.pack("!H", 65535-total)
 
 class Portal(http.server.BaseHTTPRequestHandler):
+    def send_packet(self, hdr, pkt, payload):
+        ip = bytearray(pkt[:2] + struct.pack("!H", len(payload)+20) + pkt[4:10] + bytes(2) + pkt[16:20] + pkt[12:16])
+        ip[10:12] = checksum(ip)
+        self.wfile.write(hdr[:6] + ip[2:4] + hdr[8:] + ip + payload)
+
+    def dns_tcp(self, hdr, pkt):
+        # One short DNS message on the local mock gateway, after UDP truncation.
+        seq, ack = struct.unpack("!II", pkt[24:32])
+        data = pkt[20+(pkt[32] >> 4)*4:]
+        flags = pkt[33]
+        payload = b""
+        if flags & 2:
+            self.tcp_query = bytearray()
+            seq, ack, reply_flags = seq+1, 500, 0x12
+        elif data:
+            seq += len(data)
+            self.tcp_query.extend(data)
+            reply_flags = 0x10
+            if len(self.tcp_query) >= 2 and len(self.tcp_query) == 2 + int.from_bytes(self.tcp_query[:2], "big"):
+                events.append("tcp-answer")
+                q = self.tcp_query[2:]
+                assert q[12:31] == b"\x05large\x07example\x03org\0"
+                answer = (q[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + q[12:35]
+                          + struct.pack("!HHHIH4B", 0xc00c, 1, 1, 120, 4, 10, 0, 0, 43))
+                payload = struct.pack("!H", len(answer)) + answer
+                reply_flags = 0x19
+        else:
+            return
+        tcp = bytearray(pkt[22:24] + pkt[20:22] + struct.pack("!IIHHHH", ack, seq & 0xffffffff,
+                        0x5000 | reply_flags, 8192, 0, 0) + payload)
+        tcp[16:18] = checksum(pkt[16:20] + pkt[12:16] + struct.pack("!HH", 6, len(tcp)) + tcp)
+        self.send_packet(hdr, pkt, tcp)
+
     def do_GET(self):
         assert self.path.startswith("/ssl-tunnel-connect.sslvpn?")
         self.wfile.write(b"START_TUNNEL")
+        waiting = None
         if not routes:
             return
         self.connection.settimeout(10)
@@ -23,14 +66,29 @@ class Portal(http.server.BaseHTTPRequestHandler):
             if not hdr:
                 break
             pkt = self.rfile.read(int.from_bytes(hdr[6:8], "big"))
-            if len(pkt) < 28 or pkt[0] != 0x45 or pkt[9] != 17:
+            if len(pkt) < 28 or pkt[0] != 0x45 or pkt[9] not in (6, 17):
                 continue
             if pkt[16:20] == bytes([203, 0, 113, 25]) and pkt[28:] == bytes([42]):
                 events.append("routed")
                 break
             if pkt[22:24] != bytes([0, 53]):
                 continue
-            if pkt[40:53] == b"\x07example\x03com\0":
+            if pkt[16:20] != bytes([192, 0, 2, 53]):
+                events.append("unexpected-resolver")
+                continue
+            if pkt[9] == 6:
+                self.dns_tcp(hdr, pkt)
+                continue
+            address = [203, 0, 113, 25]
+            racing = pkt[40:62] == b"\x08fallback\x07example\x03org\0"
+            if racing:
+                events.append("fallback")
+                question_end = 66
+            elif pkt[40:59] == b"\x05large\x07example\x03org\0":
+                events.append("truncated")
+                address = None
+                question_end = 63
+            elif pkt[40:53] == b"\x07example\x03com\0":
                 events.append("public-query")
                 question_end = 57
             elif pkt[40:57] == b"\x03gpu\x07example\x03org\0":
@@ -38,15 +96,18 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 question_end = 61
             else:
                 continue
-            answer = (pkt[28:30] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + pkt[40:question_end]
-                      + struct.pack("!HHHIH4B", 0xc00c, 1, 1, 120, 4, 203, 0, 113, 25))
+            answer = (pkt[28:30] + struct.pack("!5H", 0x8180 if address else 0x8380,
+                      1, int(bool(address)), 0, 0) + pkt[40:question_end])
+            if address:
+                answer += struct.pack("!HHHIH4B", 0xc00c, 1, 1, 120, 4, *address)
             udp = pkt[22:24] + pkt[20:22] + struct.pack("!HH", len(answer)+8, 0) + answer
-            ip = bytearray(pkt[:2] + struct.pack("!H", len(udp)+20) + pkt[4:10] + bytes(2) + pkt[16:20] + pkt[12:16])
-            total = sum(struct.unpack("!10H", ip))
-            while total >> 16:
-                total = (total & 65535) + (total >> 16)
-            ip[10:12] = struct.pack("!H", 65535-total)
-            self.wfile.write(hdr[:6] + struct.pack("!H", len(udp)+20) + hdr[8:] + ip + udp)
+            if racing and waiting is None:
+                waiting = (hdr, pkt, udp)
+                continue
+            self.send_packet(hdr, pkt, udp)
+            if racing:
+                self.send_packet(*waiting)
+                waiting = None
 
     def do_POST(self):
         form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
@@ -155,6 +216,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     try:
         tunnel_test = "net.openconnect_vpn.android.core.TunnelTest"
         extra = ["-e", "routes", "true", "-e", "class", tunnel_test] if routes else ["-e", "notClass", tunnel_test]
+        if virtual_dns:
+            extra += ["-e", "virtualDns", "true"]
         if split_dns:
             extra += ["-e", "splitDns", "true"]
         result = subprocess.check_output(adb + ["shell", "am", "instrument", "-w", *extra,
@@ -163,7 +226,10 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
         print(result)
         if routes:
             outside = [] if split_dns else ["public-query"]
-            expected = ["gateway-prelogin", "gateway", *outside, "dns", *outside, "routed"]
+            if virtual_dns:
+                outside = ["fallback", "fallback"] + outside
+            tcp = ["truncated", "tcp-answer"] if virtual_dns else []
+            expected = ["gateway-prelogin", "gateway", *tcp, *outside, "dns", *outside, "routed"]
             assert "OK (1 test)" in result and events == expected, events
             sys.exit(0)
         expected = []
