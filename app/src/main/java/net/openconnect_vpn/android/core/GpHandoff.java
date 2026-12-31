@@ -20,6 +20,7 @@ final class GpHandoff {
     private final ArrayDeque<InetAddress> remaining = new ArrayDeque<>();
     private long refreshAfter;
     private int lookups;
+    private boolean retriedInitialLookup;
 
     GpHandoff(Network network) { this.network = network; }
 
@@ -30,6 +31,26 @@ final class GpHandoff {
 
     InetAddress next() { return remaining.poll(); }
 
+    private static boolean usable(InetAddress address) {
+        return !address.isAnyLocalAddress() && !address.isLoopbackAddress()
+                && !address.isMulticastAddress() && !address.isLinkLocalAddress();
+    }
+
+    @androidx.annotation.RequiresApi(31)
+    private static boolean needsDns(String hostname) {
+        return hostname != null && !hostname.isEmpty() && !InetAddresses.isNumericAddress(hostname);
+    }
+
+    // Android may announce a network before its DNS is ready. Try once more
+    // before resuming the old peer, since ESP probes can end recovery early.
+    @androidx.annotation.RequiresApi(31)
+    boolean retryInitialLookup(String hostname, List<InetAddress> answers) {
+        if (lookups != 0 || retriedInitialLookup || !needsDns(hostname)) return false;
+        for (InetAddress address : answers) if (usable(address)) return false;
+        retriedInitialLookup = true;
+        return true;
+    }
+
     @androidx.annotation.RequiresApi(31)
     InetAddress accept(List<InetAddress> answers, String previous, long now) {
         if (previous != null && previous.startsWith("[") && previous.endsWith("]"))
@@ -37,18 +58,19 @@ final class GpHandoff {
         InetAddress old = previous == null || !InetAddresses.isNumericAddress(previous)
                 ? null : InetAddresses.parseNumericAddress(previous);
         remaining.clear();
-        boolean known = false;
         for (InetAddress candidate : answers) {
-            if (candidate.isAnyLocalAddress() || candidate.isLoopbackAddress()
-                    || candidate.isMulticastAddress() || candidate.isLinkLocalAddress()) continue;
-            if (candidate.equals(old)) known = true;
-            else if (!remaining.contains(candidate)) remaining.add(candidate);
+            if (!usable(candidate)) continue;
+            if (!remaining.contains(candidate)) remaining.add(candidate);
         }
-        // Prefer the authenticated gateway on a new network. After exhausting
-        // its answers, prefer a different address over the last failed peer.
-        if (known) {
-            if (lookups == 0) remaining.addFirst(old);
-            else remaining.addLast(old);
+        // Follow the new network's preferred address family, as on a fresh
+        // connection. A stale family can pass ESP probes but stall real traffic.
+        if (old != null && !remaining.isEmpty()) {
+            if (lookups > 0) {
+                // After exhausting the answers, retry the failed peer last.
+                if (remaining.remove(old)) remaining.addLast(old);
+            } else if (remaining.peek().getClass() == old.getClass() && remaining.remove(old)) {
+                remaining.addFirst(old);
+            }
         }
         refreshAfter = now + Math.min(60000L, 8000L << Math.min(lookups++, 3));
         return next();
@@ -56,8 +78,7 @@ final class GpHandoff {
 
     @androidx.annotation.RequiresApi(31)
     static List<InetAddress> resolve(Network network, String hostname) {
-        if (hostname == null || hostname.isEmpty() || InetAddresses.isNumericAddress(hostname))
-            return Collections.emptyList();
+        if (!needsDns(hostname)) return Collections.emptyList();
         CancellationSignal cancel = new CancellationSignal();
         CompletableFuture<List<InetAddress>> result = new CompletableFuture<>();
         try {

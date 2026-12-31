@@ -29,10 +29,42 @@ public class GpHandoffTest {
         assertEquals(home, new GpHandoff(null).accept(Collections.singletonList(home), "[64:ff9b::c000:204]", 0));
         assertEquals(carrier, new GpHandoff(null).accept(Collections.singletonList(carrier), "192.0.2.4", 0));
         assertEquals(home, new GpHandoff(null).accept(Arrays.asList(alt, home), "192.0.2.4", 0));
-        assertEquals(carrier, new GpHandoff(null).accept(Arrays.asList(alt, carrier), "[64:ff9b::c000:204]", 0));
         assertNull(new GpHandoff(null).accept(Collections.emptyList(), "192.0.2.4", 0));
         assertNull(new GpHandoff(null).accept(Arrays.asList(InetAddress.getByName("127.0.0.1"),
                 InetAddress.getByName("ff02::1")), "192.0.2.4", 0));
+    }
+
+    @Test public void followNewNetworksPreferredFamilyAndKeepPreviousAsFallback() throws Exception {
+        InetAddress wifi = InetAddress.getByName("192.0.2.4");
+        InetAddress mobile = InetAddress.getByName("64:ff9b::c000:204");
+        GpHandoff toMobile = new GpHandoff(null);
+        assertEquals(mobile, toMobile.accept(Arrays.asList(InetAddress.getByName("127.0.0.1"),
+                mobile, wifi, mobile, wifi), "192.0.2.4", 0));
+        assertEquals(wifi, toMobile.next());
+        assertNull(toMobile.next());
+
+        GpHandoff toWifi = new GpHandoff(null);
+        assertEquals(wifi, toWifi.accept(Arrays.asList(wifi, mobile), "[64:ff9b::c000:204]", 0));
+        assertEquals(mobile, toWifi.next());
+        assertNull(toWifi.next());
+    }
+
+    @Test public void retryOnlyTheInitialUnusableHostnameLookupOnce() throws Exception {
+        String name = "gateway.example";
+        GpHandoff attempt = new GpHandoff(null);
+        assertFalse(attempt.retryInitialLookup("192.0.2.4", Collections.emptyList()));
+        assertFalse(attempt.retryInitialLookup(null, Collections.emptyList()));
+        assertTrue(attempt.retryInitialLookup(name, Collections.emptyList()));
+        assertFalse(attempt.retryInitialLookup(name, Collections.emptyList()));
+        InetAddress old = InetAddress.getByName("192.0.2.4");
+        InetAddress next = InetAddress.getByName("2001:db8::4");
+        assertEquals(next, attempt.accept(Arrays.asList(next, old), old.getHostAddress(), 0));
+        assertTrue(new GpHandoff(null).retryInitialLookup(name,
+                Collections.singletonList(InetAddress.getByName("::1"))));
+        GpHandoff ready = new GpHandoff(null);
+        assertFalse(ready.retryInitialLookup(name, Collections.singletonList(old)));
+        assertEquals(old, ready.accept(Collections.singletonList(old), old.getHostAddress(), 0));
+        assertFalse(ready.retryInitialLookup(name, Collections.emptyList()));
     }
 
     @Test public void rotateAllAnswersAndRetrySlowDns() throws Exception {

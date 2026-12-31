@@ -197,8 +197,8 @@ Enable **GlobalProtect session → Battery-saving heartbeat** and reconnect
 to change the idle probe interval from 10 to 30 seconds for ESP and HTTPS.
 A valid positive **Override DPD timeout** takes priority. Blank or invalid
 values leave the selected heartbeat in effect. With the 30-second setting,
-detecting an idle dead peer can take about 75 seconds, followed by up to
-five seconds of ESP probes before HTTPS fallback. If idle connections drop or
+detecting an idle dead peer can take about 75 seconds. Recovery then probes
+ESP and can refresh the gateway configuration as described below. If idle connections drop or
 ESP frequently falls back to HTTPS, turn the switch off and reconnect.
 
 The Status and Log screens request traffic statistics only while visible
@@ -247,7 +247,8 @@ with your own key. Keep private keys and credentials outside the repository.
 
 With the OpenConnect submodule checked out, run the native recovery tests
 on Linux with Python 3, GNU patch and a C compiler. These use simulated
-clocks and sockets to check ESP recovery, interrupted HIP checks, IPv4/IPv6
+clocks and sockets to check ESP recovery, configuration refresh after a
+handoff or dead peer, interrupted HIP checks, IPv4/IPv6
 gateway changes, port preservation and deadlines under continuous DNS traffic.
 
 ```sh
@@ -304,6 +305,13 @@ The `--renumber` tests change the assigned tunnel address on reconnect and
 check that no traffic from the old address reaches the gateway. With Virtual
 DNS enabled, the fixture changes both IPv4 and IPv6. The `--reject-rebind`
 test checks that a failed tunnel replacement stops recovery before HIP.
+The `--esp-handoff` test keeps the same gateway address and leaves ESP
+probes unanswered. The gateway accepts HTTPS even with stale settings.
+The test requires one fresh configuration, a new client address, a smaller
+Android tunnel MTU, one restoration notification after both probe windows,
+and working DNS and routed traffic over HTTPS. The `--mtu-handoff` test raises
+the MTU without changing the client address. The `--small-mtu` test checks
+HTTPS fallback when ESP cannot carry the minimum IPv6 packet size.
 
 ```sh
 (
@@ -320,6 +328,10 @@ test checks that a failed tunnel replacement stops recovery before HIP.
     python3 misc/test-saml.py --virtual-dns --mdns
     python3 misc/test-saml.py --handoff
     python3 misc/test-saml.py --virtual-dns --handoff
+    python3 misc/test-saml.py --esp-handoff
+    python3 misc/test-saml.py --virtual-dns --esp-handoff
+    python3 misc/test-saml.py --mtu-handoff
+    python3 misc/test-saml.py --small-mtu
     python3 misc/test-saml.py --virtual-dns --stall
     python3 misc/test-saml.py --renumber
     python3 misc/test-saml.py --virtual-dns --renumber
@@ -379,12 +391,29 @@ server sessions or signing you out of your web browser.
 
 On Android 12 and later, automatic reconnect listens for changes to the
 underlying network. During recovery the app shows **Reconnecting**. When
-switching networks, the app looks up the gateway on the new network so a
-carrier-specific IPv6 address can be replaced by a usable Wi-Fi address
-and vice versa. The gateway hostname, ports and authenticated session are
-preserved. If the first address fails, the app tries alternate answers and
+switching networks, the app looks up the gateway on the new network and
+follows Android's preferred address family, just as a fresh connection would.
+It prefers the previous gateway address only within that family. If the
+initial lookup returns no usable address, the app retries once after 350 ms
+before falling back to the previous address. The gateway hostname, ports and
+authenticated session are preserved. If the first address fails, the app tries alternate answers and
 refreshes DNS at increasing intervals during recovery. There are no periodic
 gateway lookups on a healthy tunnel.
+
+When automatic reconnect resumes ESP after a pause or a dead peer, it
+first tries the existing session for up to five seconds. If the gateway
+doesn't answer, OpenConnect requests fresh configuration using the current
+login. This prevents an HTTPS fallback from reusing an obsolete tunnel
+address. If the gateway supplies new ESP keys, the app tries them for up
+to five more seconds before falling back to HTTPS. This adds no periodic
+probes during normal use.
+
+With automatic reconnect enabled, the app recalculates the tunnel packet
+size (MTU) when the gateway leaves it unspecified or sends zero. If ESP
+resumes without a new configuration, the app checks the new UDP socket's
+path MTU once. It rebuilds the Android VPN interface if the size changes,
+even when the client address stays the same. If ESP cannot carry the
+minimum packet size for the tunnel, OpenConnect uses HTTPS.
 
 The gateway can also assign a new client IP during reconnect. The app
 discards packets queued for the old address, reapplies the profile's app

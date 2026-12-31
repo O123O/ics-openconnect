@@ -351,13 +351,11 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			}
 		}
 
-		// The gateway may reassign the client IP despite preferred-ip.
-		// Replace the TUN before HIP and transport startup, without marking
-		// the session connected until native onReconnected confirms it.
+		// Apply address and MTU changes before native onReconnected marks
+		// the transport ready, including ESP resumes without a new login.
 		public boolean onRebindTunnel() {
 			if (mRequestDisconnect) return false;
 			if (Build.VERSION.SDK_INT >= 33 && phoneDns != null) phoneDns.addressChanged();
-			log("Gateway changed the VPN client address, rebuilding tunnel");
 			return refreshRoutes(true);
 		}
 
@@ -377,7 +375,12 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 						if (policyChanged) logExclusions();
 					}
 					connectionInfo = ip;
+					int oldMtu = tunnelMtu;
 					if (!replaceTunnel()) return false;
+					if (oldMtu != tunnelMtu)
+						log("Updated tunnel MTU from " + oldMtu + " to " + tunnelMtu);
+					else if (rebind)
+						log("Rebuilt tunnel for new VPN client address");
 				}
 				// Only publish after the transport is established.
 				if (!rebind) publishIPInfo();
@@ -1076,14 +1079,21 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				current = handoff;
 				peer = current.next();
 			}
-			List<InetAddress> answers = peer == null
-					? GpHandoff.resolve(current.network, mOC.getDNSName()) : null;
+			String hostname = peer == null ? mOC.getDNSName() : null;
+			List<InetAddress> answers = peer == null ? GpHandoff.resolve(current.network, hostname) : null;
 			synchronized (mMainloopLock) {
 				if (mRequestDisconnect) {
 					betweenLoops = false;
 					return true;
 				}
 				if (current != handoff || mRequestPause) continue;
+				if (answers != null && current.retryInitialLookup(hostname, answers)) {
+					// Release the lock and recheck cancellation and the current network.
+					try {
+						mMainloopLock.wait(350);
+					} catch (InterruptedException ignored) {}
+					continue;
+				}
 				if (answers != null)
 					peer = current.accept(answers, mOC.getHostname(), SystemClock.elapsedRealtime());
 				betweenLoops = false;

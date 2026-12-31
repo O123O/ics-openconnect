@@ -9,13 +9,25 @@ if not serial.startswith("emulator-"):
 adb = ["adb", "-s", serial]
 events = []
 stall = "--stall" in sys.argv
+small_mtu = "--small-mtu" in sys.argv
+mtu_handoff = "--mtu-handoff" in sys.argv or small_mtu
+esp_handoff = "--esp-handoff" in sys.argv or mtu_handoff
 reject_rebind = "--reject-rebind" in sys.argv
-renumber = "--renumber" in sys.argv or reject_rebind
-handoff = "--handoff" in sys.argv or stall or renumber
-mdns = "--mdns" in sys.argv or handoff
+renumber = "--renumber" in sys.argv or reject_rebind or "--esp-handoff" in sys.argv
+handoff = "--handoff" in sys.argv or stall or renumber or mtu_handoff
+mdns = "--mdns" in sys.argv or (handoff and not esp_handoff)
 split_dns = "--split-dns" in sys.argv or mdns
 virtual_dns = "--virtual-dns" in sys.argv
-routes = "--routes" in sys.argv or split_dns or virtual_dns
+routes = "--routes" in sys.argv or split_dns or virtual_dns or handoff
+
+def mock_ipsec():
+    # Only loopback probes are sent. Leave both sets unanswered to force HTTPS.
+    keys = "".join(f"<{name}><bits>{size * 8}</bits><val>{os.urandom(size).hex()}</val></{name}>"
+                   for name, size in (("ekey-c2s", 16), ("ekey-s2c", 16),
+                                      ("akey-c2s", 32), ("akey-s2c", 32)))
+    return ("<ipsec><udp-port>18443</udp-port><enc-algo>aes-128-cbc</enc-algo>"
+            "<hmac-algo>sha256</hmac-algo><c2s-spi>1020</c2s-spi><s2c-spi>3040</s2c-spi>"
+            f"{keys}</ipsec>")
 
 def checksum(data):
     if len(data) % 2:
@@ -78,6 +90,8 @@ class Portal(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path.startswith("/ssl-tunnel-connect.sslvpn?")
+        if esp_handoff:
+            events.append(f"tunnel-{self.server.configs}")
         if stall and self.server.configs == 4:
             events.append("stall")
             self.connection.settimeout(26)
@@ -100,6 +114,9 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 break
             if pkt[16:20] == bytes([203, 0, 113, 25]) and pkt[28:] == bytes([42]):
                 events.append("routed")
+                # Let the client disconnect. Closing here triggers another recovery.
+                if esp_handoff:
+                    continue
                 break
             if pkt[22:24] != bytes([0, 53]):
                 continue
@@ -232,8 +249,12 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 self.server.address = "192.0.2.6"
                 if virtual_dns:
                     self.server.address6 = "2001:db8::6"
+            if esp_handoff:
+                events.append(f"config-{self.server.configs}")
             body = (f"<response><ip-address>{self.server.address}</ip-address><gw-address>127.0.0.1</gw-address>"
                     f"<ip-address-v6>{self.server.address6}</ip-address-v6>"
+                    f"{'<mtu>0</mtu>' if mtu_handoff else ''}"
+                    f"{mock_ipsec() if esp_handoff else ''}"
                     "<dns><member>192.0.2.53</member></dns>"
                     "<unknown-field>private-marker</unknown-field>"
                     "<exclude-split-tunneling-domain><member>*.skip.example.org</member>"
@@ -287,6 +308,10 @@ with tempfile.TemporaryDirectory() as tmp, GatewayServer(("127.0.0.1", 0), Porta
             extra += ["-e", "renumber", "true"]
         if handoff:
             extra += ["-e", "handoff", "true"]
+        if esp_handoff:
+            extra += ["-e", "espHandoff", "true"]
+        if small_mtu:
+            extra += ["-e", "smallMtu", "true"]
         if mdns:
             extra += ["-e", "mdns", "true"]
         result = subprocess.check_output(adb + ["shell", "am", "instrument", "-w", *extra,
@@ -301,8 +326,10 @@ with tempfile.TemporaryDirectory() as tmp, GatewayServer(("127.0.0.1", 0), Porta
             if virtual_dns:
                 outside = ["fallback", "fallback"] + outside
             tcp = ["truncated", "tcp-answer"] if virtual_dns else []
-            failures = ["short-length", "short-chunk", "tls-stall", "stall"] if stall else []
-            expected = ["gateway-prelogin", "gateway", *failures, *tcp, *outside, "dns", *outside, "routed"]
+            recovery = ["short-length", "short-chunk", "tls-stall", "stall"] if stall else []
+            if esp_handoff:
+                recovery = ["config-1", "config-2", "tunnel-2"]
+            expected = ["gateway-prelogin", "gateway", *recovery, *tcp, *outside, "dns", *outside, "routed"]
             if stall:
                 expected.append("logout")
             assert "OK (1 test)" in result and events == expected, events

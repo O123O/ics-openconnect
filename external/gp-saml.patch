@@ -750,7 +750,81 @@
  			vpninfo->delay_tunnel_reason = "awaiting GPST ESP connection";
  		}
  	} else if (vpninfo->dtls_state != DTLS_DISABLED)
-@@ -755,7 +756,7 @@
+@@ -629,6 +630,9 @@
+ 
+ 	free(s);
+ 
++	/* install_vpn_opts inherits the previous MTU for a missing or zero
++	 * value. Remember when GP expects a fresh calculation on this path. */
++	vpninfo->android_gp_auto_mtu = !new_ip_info.mtu;
+ 	ret = install_vpn_opts(vpninfo, new_opts, &new_ip_info);
+ 	if (ret) {
+ 	err:
+@@ -639,8 +643,20 @@
+ 	return ret;
+ }
+ 
++static int gpst_esp_mtu(struct openconnect_info *vpninfo)
++{
++	return calculate_mtu(vpninfo, 1, ESP_HEADER_SIZE + vpninfo->hmac_out_len + MAX_IV_SIZE,
++			     ESP_FOOTER_SIZE, 16);
++}
++
++static int android_min_mtu(struct openconnect_info *vpninfo)
++{
++	return vpninfo->ip_info.addr6 || vpninfo->ip_info.netmask6 ? 1280 : 576;
++}
++
+ static int gpst_get_config(struct openconnect_info *vpninfo)
+ {
++	int previous_mtu = vpninfo->ip_info.mtu;
+ 	char *orig_path;
+ 	int result;
+ 	struct oc_text_buf *request_body = buf_alloc();
+@@ -684,7 +700,7 @@
+ 		goto out;
+ 	}
+ 
+-	if (!vpninfo->ip_info.mtu) {
++	if (!vpninfo->ip_info.mtu || (vpninfo->android_rebind_tun && vpninfo->android_gp_auto_mtu)) {
+ 		/* FIXME: GP gateway config always seems to be <mtu>0</mtu> */
+ 		char *no_esp_reason = NULL;
+ #ifdef HAVE_ESP
+@@ -696,11 +712,7 @@
+ 		no_esp_reason = _("ESP support not available in this build");
+ #endif
+ 		if (!no_esp_reason)
+-			vpninfo->ip_info.mtu = calculate_mtu(
+-				vpninfo, 1,
+-				ESP_HEADER_SIZE + vpninfo->hmac_out_len + MAX_IV_SIZE, /* ESP header size */
+-				ESP_FOOTER_SIZE, /* ESP footer (contributes to payload before padding) */
+-				16 /* blocksize for both AES-128 and AES-256 */ );
++			vpninfo->ip_info.mtu = gpst_esp_mtu(vpninfo);
+ 		else
+ 			vpninfo->ip_info.mtu = calculate_mtu(vpninfo, 0, TLS_OVERHEAD, 0, 1);
+ 
+@@ -709,6 +721,20 @@
+ 			     no_esp_reason ? "SSL tunnel. " : "ESP tunnel", no_esp_reason ? : "");
+ 		/* return -EINVAL; */
+ 	}
++#ifdef __ANDROID__
++	/* Android's VPN builder has a minimum packet size. HTTPS can
++	 * segment these packets even when a single ESP datagram can't fit. */
++	if (vpninfo->ip_info.mtu < android_min_mtu(vpninfo)) {
++		if (vpninfo->dtls_state == DTLS_SECRET && vpninfo->proto->udp_shutdown) {
++			vpn_progress(vpninfo, PRG_INFO, _("ESP path MTU too small; using HTTPS.\n"));
++			vpninfo->proto->udp_shutdown(vpninfo);
++			vpninfo->delay_tunnel_reason = NULL;
++		}
++		vpninfo->ip_info.mtu = android_min_mtu(vpninfo);
++	}
++#endif
++	if (vpninfo->android_rebind_tun && tun_is_up(vpninfo) && previous_mtu != vpninfo->ip_info.mtu)
++		vpninfo->android_rebind_pending = 1;
+ 
+ out:
+ 	buf_free(request_body);
+@@ -755,7 +781,7 @@
  			goto out;
  		vpn_progress(vpninfo, PRG_ERR,
  		             _("Error fetching GET-tunnel HTTPS response.\n"));
@@ -759,7 +833,7 @@
  		goto out;
  	}
  
-@@ -769,15 +770,13 @@
+@@ -769,15 +795,13 @@
  		if (ret==sizeof(start_tunnel)) {
  			ret = vpninfo->ssl_gets(vpninfo, buf+sizeof(start_tunnel), sizeof(buf)-sizeof(start_tunnel));
  			ret = (ret>0 ? ret : 0) + sizeof(start_tunnel);
@@ -776,7 +850,7 @@
  			ret = -EINVAL;
  		}
  	}
-@@ -910,6 +909,78 @@
+@@ -910,6 +934,78 @@
  	return result;
  }
  
@@ -855,7 +929,7 @@
  static int run_hip_script(struct openconnect_info *vpninfo)
  {
  #if !defined(_WIN32) && !defined(__native_client__)
-@@ -922,9 +993,8 @@
+@@ -922,9 +1018,8 @@
  		/* Only warn once */
  		if (!vpninfo->last_trojan) {
  			vpn_progress(vpninfo, PRG_ERR,
@@ -866,7 +940,7 @@
  #if defined(_WIN32) || defined(__native_client__)
  				     _("However, running the HIP report submission script on this platform is not yet implemented.")
  #else
-@@ -1063,7 +1133,10 @@
+@@ -1063,7 +1158,10 @@
  	if (ret == -EAGAIN) {
  		vpn_progress(vpninfo, PRG_DEBUG,
  					 _("Gateway says HIP report submission is needed.\n"));
@@ -878,7 +952,7 @@
  	} else if (ret == 0)
  		vpn_progress(vpninfo, PRG_DEBUG,
  					 _("Gateway says no HIP report submission is needed.\n"));
-@@ -1071,6 +1144,34 @@
+@@ -1071,6 +1169,36 @@
  	return ret;
  }
  
@@ -901,9 +975,11 @@
 +	vpninfo->cstp_pkt = NULL;
 +	free_pkt(vpninfo, vpninfo->tun_pkt);
 +	vpninfo->tun_pkt = NULL;
++	free_pkt(vpninfo, vpninfo->dtls_pkt);
++	vpninfo->dtls_pkt = NULL;
 +	if (!vpninfo->android_rebind_tun(vpninfo->cbdata) ||
 +	    vpninfo->tun_fd == old_fd || !tun_is_up(vpninfo)) {
-+		vpninfo->quit_reason = "Failed to apply new VPN client address";
++		vpninfo->quit_reason = "Failed to update Android VPN interface";
 +		return -EIO;
 +	}
 +	vpninfo->android_rebind_pending = 0;
@@ -913,10 +989,11 @@
  int gpst_setup(struct openconnect_info *vpninfo)
  {
  	int ret;
-@@ -1083,6 +1184,11 @@
+@@ -1083,6 +1211,12 @@
  	ret = gpst_get_config(vpninfo);
  	if (ret)
  		goto out;
++	vpninfo->android_esp_resume = 0;
 +	if (vpninfo->android_rebind_pending) {
 +		ret = android_replace_tun(vpninfo);
 +		if (ret)
@@ -925,7 +1002,7 @@
  
  	/* Always check HIP after getting configuration */
  	ret = check_and_maybe_submit_hip_report(vpninfo);
-@@ -1105,9 +1211,25 @@
+@@ -1105,9 +1239,25 @@
  	ret = gpst_connect(vpninfo);
  
  out:
@@ -951,18 +1028,55 @@
  int gpst_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
  {
  	int ret;
-@@ -1125,6 +1247,8 @@
+@@ -1122,9 +1272,30 @@
+ 	case DTLS_CONNECTING: /* Can never happen */
+ 	case DTLS_CONNECTED:
+ 		openconnect_close_https(vpninfo, 0); /* don't keep stale HTTPS socket */
++		/* A retained ESP session can move to a new network without a
++		 * configuration request. Sample the connected UDP path once. */
++		if (vpninfo->android_esp_resume && vpninfo->android_gp_auto_mtu &&
++		    vpninfo->android_rebind_tun && tun_is_up(vpninfo)) {
++			int payload = gpst_esp_mtu(vpninfo);
++			int mtu = MAX(payload, android_min_mtu(vpninfo));
++			if (mtu != vpninfo->ip_info.mtu) {
++				vpninfo->ip_info.mtu = mtu;
++				ret = android_replace_tun(vpninfo);
++				if (ret)
++					return ret;
++			}
++			if (payload < mtu) {
++				vpn_progress(vpninfo, PRG_INFO, _("ESP path MTU too small; using HTTPS.\n"));
++				vpninfo->android_esp_resume = 0;
++				goto use_https;
++			}
++		}
  		vpn_progress(vpninfo, PRG_INFO,
  			     _("ESP tunnel connected; exiting HTTPS mainloop.\n"));
  		vpninfo->dtls_state = DTLS_ESTABLISHED;
++		vpninfo->android_esp_resume = 0;
 +		if (vpninfo->android_retry_allowed && vpninfo->reconnected)
 +			vpninfo->reconnected(vpninfo->cbdata);
  		/* Now that we are connected, let's ensure timeout is less than
  		 * or equal to DTLS DPD/keepalive else we might over sleep, eg
  		 * if timeout is set to DTLS attempt period from ESP mainloop,
-@@ -1152,11 +1276,28 @@
+@@ -1148,15 +1319,43 @@
+ 			return 0;
+ 		}
+ 
++		/* A gateway can accept HTTPS keepalives with the previous network's
++		 * configuration while dropping all inner traffic. If retained ESP keys
++		 * failed, refresh the client address and keys before allowing HTTPS.
++		 * A fresh configuration still gets the normal bounded fallback. */
++		if (vpninfo->android_esp_resume) {
++			vpn_progress(vpninfo, PRG_INFO,
++				     _("ESP resume failed; refreshing GlobalProtect configuration.\n"));
++			goto do_reconnect;
++		}
++
+ 		/* ... before we switch to HTTPS instead */
  		vpn_progress(vpninfo, PRG_ERR,
  				     _("Failed to connect ESP tunnel; using HTTPS instead.\n"));
++	use_https:
  		/* XX: gpst_connect does nothing if ESP is enabled and has secrets */
 +		if (vpninfo->android_retry_allowed) {
 +			if (!vpninfo->android_retry_allowed(vpninfo->cbdata)) {
@@ -990,7 +1104,7 @@
  		break;
  	case DTLS_NOSECRET:
  		/* HTTPS tunnel already started, or getconfig.esp did not provide any ESP keys */
-@@ -1166,7 +1307,7 @@
+@@ -1166,7 +1365,7 @@
  	}
  
  	if (vpninfo->ssl_fd == -1)
@@ -999,7 +1113,7 @@
  
  	while (readable) {
  		/* Some servers send us packets that are larger than
-@@ -1304,14 +1445,27 @@
+@@ -1304,14 +1503,27 @@
  		 * if needed.
  		 */
  		openconnect_close_https(vpninfo, 0);
@@ -1028,7 +1142,7 @@
  			vpninfo->quit_reason = "GPST connect failed";
  		return ret;
  	}
-@@ -1320,18 +1474,26 @@
+@@ -1320,18 +1532,26 @@
  	case KA_REKEY:
  	do_rekey:
  		vpn_progress(vpninfo, PRG_INFO, _("GlobalProtect rekey due\n"));
@@ -1056,7 +1170,7 @@
  		if (vpninfo->proto->udp_setup)
  			vpninfo->proto->udp_setup(vpninfo);
  		return 1;
-@@ -1387,7 +1549,8 @@
+@@ -1387,7 +1607,8 @@
  		if (!strcasecmp(hname, "saml-username")) {
  			free(vpninfo->sso_username);
  			vpninfo->sso_username = strdup(hval);
@@ -1066,7 +1180,7 @@
  			   !strcasecmp(hname, "portal-userauthcookie")) {
  			free(vpninfo->sso_token_cookie);
  			free(vpninfo->sso_cookie_value);
-@@ -1601,3 +1764,11 @@
+@@ -1601,3 +1822,11 @@
  	}
  }
  #endif /* HAVE_ESP */
@@ -1088,7 +1202,7 @@
  
  #define REDIR_TYPE_NONE		0
  #define REDIR_TYPE_NEWHOST	1
-@@ -643,6 +644,15 @@
+@@ -643,6 +644,17 @@
  
  	int disable_ipv6;
  	int reconnect_timeout;
@@ -1096,6 +1210,8 @@
 +	int (*android_refresh_peer)(void *);
 +	int (*android_rebind_tun)(void *);
 +	int android_rebind_pending;
++	int android_esp_resume;
++	int android_gp_auto_mtu;
 +	int64_t android_io_deadline;
 +	int (*android_dns)(void *, unsigned char *, int, int, int, int);
 +	int android_virtual_dns;
@@ -1104,7 +1220,7 @@
  	int reconnect_interval;
  	int dtls_attempt_period;
  	int udp_probes_sent;
-@@ -1516,6 +1526,9 @@
+@@ -1516,6 +1528,9 @@
  
  /* mainloop.c */
  int tun_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable, int did_work);
@@ -1625,7 +1741,17 @@
  			while ((this = dequeue_packet(&vpninfo->incoming_queue)))
  				free_pkt(vpninfo, this);
  #ifdef HAVE_VHOST
-@@ -409,8 +534,14 @@
+@@ -285,6 +410,9 @@
+ 				/* close all connections and wait for the user to call
+ 				   openconnect_mainloop() again */
+ 				openconnect_close_https(vpninfo, 0);
++				if (vpninfo->android_retry_allowed)
++					vpninfo->android_esp_resume = vpninfo->dtls_state == DTLS_SECRET ||
++						vpninfo->dtls_state > DTLS_DISABLED;
+ 				if (vpninfo->dtls_state > DTLS_DISABLED) {
+ 					vpninfo->proto->udp_close(vpninfo);
+ 					vpninfo->new_dtls_started = 0;
+@@ -409,8 +537,14 @@
  #endif
  	}
  
@@ -1721,7 +1847,7 @@
  			vpninfo->proto->udp_close(vpninfo);
  			return 0;
  		}
-@@ -287,15 +256,36 @@
+@@ -287,15 +256,39 @@
  
  	if (vpninfo->dtls_need_reconnect) {
  	need_reconnect:
@@ -1731,6 +1857,9 @@
 +			vpninfo->quit_reason = "ESP reconnect disabled or expired";
 +			return -ENETDOWN;
 +		}
++		/* A dead peer can precede or replace Android's network callback. */
++		if (vpninfo->android_retry_allowed && vpninfo->dtls_state == DTLS_ESTABLISHED)
++			vpninfo->android_esp_resume = 1;
  		if (vpninfo->proto->udp_close)
  			vpninfo->proto->udp_close(vpninfo);
 +		if (vpninfo->proto->tcp_mainloop == gpst_mainloop)
@@ -1868,3 +1997,36 @@
  	if (vpninfo->ip_info.addr) {
  		if (!ip_info->addr || strcmp(ip_info->addr, vpninfo->ip_info.addr)) {
  			vpn_progress(vpninfo, PRG_ERR,
+--- a/mtucalc.c
++++ b/mtucalc.c
+@@ -45,6 +45,18 @@
+ 	int mtu = vpninfo->reqmtu, base_mtu = vpninfo->basemtu;
+ 	int mss = 0;
+ 
++#if defined(IP_MTU) && defined(IPV6_MTU)
++	/* An Android GP handoff can restore ESP without a live TLS socket. */
++	if (is_udp && vpninfo->android_esp_resume && vpninfo->dtls_fd >= 0 && !mtu && !base_mtu) {
++		int v6 = vpninfo->peer_addr->sa_family == AF_INET6;
++		socklen_t size = sizeof(base_mtu);
++
++		if (getsockopt(vpninfo->dtls_fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
++			       v6 ? IPV6_MTU : IP_MTU, &base_mtu, &size) || base_mtu <= 0)
++			return vpninfo->ip_info.mtu;
++	}
++#endif
++
+ 	/* Try to figure out base_mtu (from TCP PMTU), and save TCP MSS for later */
+ #if defined(__linux__) && defined(TCP_INFO)
+ 	if (!mtu) {
+@@ -84,7 +96,10 @@
+ 		base_mtu = 1406;
+ 	}
+ 
+-	if (base_mtu < 1280)
++	/* IPv4 can report a real PMTU below the IPv6 minimum. Keep that
++	 * ceiling for automatic GP ESP sizing and let GP handle its TUN floor. */
++	if (base_mtu < 1280 && !(is_udp && vpninfo->android_gp_auto_mtu &&
++				 !vpninfo->basemtu && vpninfo->peer_addr->sa_family == AF_INET))
+ 		base_mtu = 1280;
+ 
+ 	vpn_progress(vpninfo, PRG_TRACE, _("Using base_mtu of %d\n"), base_mtu);

@@ -30,14 +30,18 @@ public class TunnelTest {
     private final boolean virtual = "true".equals(InstrumentationRegistry.getArguments().getString("virtualDns"));
     private final boolean mdns = "true".equals(InstrumentationRegistry.getArguments().getString("mdns"));
     private final boolean handoff = "true".equals(InstrumentationRegistry.getArguments().getString("handoff"));
+    private final boolean espHandoff = "true".equals(InstrumentationRegistry.getArguments().getString("espHandoff"));
+    private final boolean smallMtu = "true".equals(InstrumentationRegistry.getArguments().getString("smallMtu"));
     private final boolean stall = "true".equals(InstrumentationRegistry.getArguments().getString("stall"));
     private CountDownLatch retry = new CountDownLatch(1);
     private final CountDownLatch restored = new CountDownLatch(1);
-    private int refreshes, rebinds;
+    private int refreshes, rebinds, restorations;
+    private long restoredAt;
     private volatile String clientAddress = CLIENT;
     private String clientAddress6 = "2001:db8::5";
     private final boolean rejectRebind = "true".equals(InstrumentationRegistry.getArguments().getString("rejectRebind"));
     private final boolean renumber = "true".equals(InstrumentationRegistry.getArguments().getString("renumber"));
+    private int tunnelMtu = 1400;
     private volatile long cancelledAt;
     private final String resolver = virtual ? "198.18.0.2" : DNS;
 
@@ -46,11 +50,11 @@ public class TunnelTest {
         boolean install() throws Exception {
             android.net.VpnService.Builder b = service.new Builder();
             b.addAllowedApplication(ctx.getPackageName());
-            b.addAddress(clientAddress, 32).addAddress(clientAddress6, 128).setMtu(1400);
+            b.addAddress(clientAddress, 32).addAddress(clientAddress6, 128).setMtu(tunnelMtu);
             rules.apply(b);
             ParcelFileDescriptor old = tun;
             tun = b.establish();
-            if (split != null) split.attach(tun, 1400);
+            if (split != null) split.attach(tun, tunnelMtu);
             try {
                 return tun != null && setupTunFD(tun.getFd()) == 0;
             } finally { if (old != null) old.close(); }
@@ -71,6 +75,7 @@ public class TunnelTest {
             if (split != null) split.addressChanged();
             clientAddress = current.addr;
             clientAddress6 = current.addr6;
+            if (espHandoff) tunnelMtu = current.MTU;
             rebinds++;
             if (rejectRebind) return false;
             assertEquals(java.util.Collections.singletonList(DNS), current.DNS);
@@ -79,7 +84,11 @@ public class TunnelTest {
         }
         public boolean onRefreshPeer() { refreshes++; return true; }
         public boolean onRetryAllowed() { retry.countDown(); return true; }
-        public void onReconnected() { restored.countDown(); }
+        public void onReconnected() {
+            restorations++;
+            restoredAt = SystemClock.elapsedRealtime();
+            restored.countDown();
+        }
     }
 
     private android.net.Network vpnNetwork() {
@@ -260,6 +269,16 @@ public class TunnelTest {
 
     private void changeGateway(Client client) throws Exception {
         GpSession.watchRetries(client);
+        if (espHandoff) {
+            // The IP of the gateway can stay unchanged while the client moves
+            // networks. Pause with ESP keys and leave the probes unanswered.
+            assertEquals(0, client.setupDTLS(60));
+            client.pause();
+            assertEquals(0, client.mainloop(30, 1));
+            assertEquals(0, GpSession.updatePeer(client, InetAddress.getByName("127.0.0.1").getAddress()));
+            client.setReqMTU(smallMtu ? 1232 : renumber ? 1416 : 1464);
+            return;
+        }
         // The active app network is already the VPN. Gateway DNS must bypass it.
         assertFalse(GpHandoff.resolve(wifiNetwork(), "example.com").isEmpty());
         client.pause();
@@ -341,7 +360,13 @@ public class TunnelTest {
             client.setCSDWrapper("builtin:android", null, null);
             assertEquals(0, client.parseURL("https://127.0.0.1:18443"));
             assertEquals(0, GpSession.authenticate(client, new String[]{"alice","gateway-ticket",null}, true, new String[3]));
+            // Supply the available UDP payload so the loopback MTU doesn't affect the test.
+            if (espHandoff) client.setReqMTU(renumber ? 1464 : 1416);
             assertEquals(0, client.makeCSTPConnection());
+            if (espHandoff) {
+                tunnelMtu = client.getIPInfo().MTU;
+                assertEquals(renumber ? 1422 : 1374, tunnelMtu);
+            }
             splitEnabled = "true".equals(InstrumentationRegistry.getArguments().getString("splitDns"));
             if (splitEnabled) split = new SplitDns(ctx, mdns
                     ? WifiMdns.parseHosts("office-printer.local=10.0.2.51") : null);
@@ -357,13 +382,23 @@ public class TunnelTest {
             }
             // A due timer must fire once and disarm while no addresses are installed.
             DestinationRules.scheduleExpiry(client, SystemClock.elapsedRealtime() + 100);
+            long started = SystemClock.elapsedRealtime();
             FutureTask<Boolean> traffic = new FutureTask<>(() -> {
                 try {
-                    if (handoff) assertTrue("transport was not restored", restored.await(5, TimeUnit.SECONDS));
-                    assertEquals(renumber ? 1 : 0, rebinds);
+                    if (handoff) assertTrue("transport was not restored",
+                            restored.await(espHandoff ? 16 : 5, TimeUnit.SECONDS));
+                    // Each five-second window uses time() rounded to whole seconds.
+                    if (espHandoff) assertTrue("restored during ESP probes",
+                            restoredAt - started >= (smallMtu ? 3900 : 7900));
+                    assertEquals(renumber || espHandoff ? 1 : 0, rebinds);
                     assertEquals(renumber ? "192.0.2.6" : CLIENT, clientAddress);
                     assertEquals(renumber && virtual ? "2001:db8::6" : "2001:db8::5", clientAddress6);
                     Thread.sleep(500);
+                    if (espHandoff) {
+                        android.net.ConnectivityManager cm = ctx.getSystemService(android.net.ConnectivityManager.class);
+                        assertEquals(smallMtu ? 1280 : renumber ? 1374 : 1422,
+                                cm.getLinkProperties(vpnNetwork()).getMtu());
+                    }
                     if (mdns) {
                         InetAddress[] resolved = vpnNetwork().getAllByName("office-printer.local");
                         assertEquals("10.0.2.51", resolved[0].getHostAddress());
@@ -397,6 +432,7 @@ public class TunnelTest {
             new Thread(traffic).start();
             client.mainloop(handoff ? 30 : -1, 10);
             assertTrue(traffic.get(8, TimeUnit.SECONDS));
+            if (espHandoff) assertEquals(1, restorations);
             if (stall) {
                 long logout = SystemClock.elapsedRealtime() - cancelledAt;
                 assertTrue("logout " + logout, logout >= 3500 && logout < 7000);
