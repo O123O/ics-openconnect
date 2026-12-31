@@ -60,6 +60,9 @@ public class AuthFormHandler extends UserDialog
 	private Context mContext;
 	private boolean isOK;
 	private AlertDialog mAlert;
+	private final boolean gatewayForm;
+	private Spinner gatewayPicker;
+	private int pendingGateway = -1;
 
 	private CheckBox savePassword = null;
 	private boolean noSave = false;
@@ -85,6 +88,10 @@ public class AuthFormHandler extends UserDialog
 		mAuthgroupSet = authgroupSet;
 		formPfx = getFormPrefix(mForm);
 		noSave = getBooleanPref("disable_username_caching");
+		gatewayForm = "_portal".equals(form.authID) && form.authgroupOpt != null
+				&& "gateway".equals(form.authgroupOpt.name);
+		// A portal location is an explicit choice, not a cached credential.
+		if (gatewayForm) return;
 
 		String s = getStringPref("batch_mode");
 		if (s.equals("empty_only")) {
@@ -111,16 +118,35 @@ public class AuthFormHandler extends UserDialog
 
 	@Override
 	public void onDismiss(DialogInterface dialog) {
+		if (dialog != mAlert) return;
+		mAlert = null;
 		// catches OK, Cancel, and Back button presses
-		if (isOK) {
-			saveAndStore();
+		if (!isOK) {
+			gatewayPicker = null;
+			finish(LibOpenConnect.OC_FORM_RESULT_CANCELLED);
+			return;
 		}
-		finish(isOK ? LibOpenConnect.OC_FORM_RESULT_OK : LibOpenConnect.OC_FORM_RESULT_CANCELLED);
+		int result = LibOpenConnect.OC_FORM_RESULT_OK;
+		if (gatewayPicker != null) {
+			int position = gatewayPicker.getSelectedItemPosition();
+			gatewayPicker = null;
+			LibOpenConnect.FormOpt gateway = mForm.authgroupOpt;
+			if (position < 0 || position >= gateway.choices.size()) {
+				finish(LibOpenConnect.OC_FORM_RESULT_CANCELLED);
+				return;
+			}
+			gateway.userData = gateway.choices.get(position).name;
+			// Only NEWGROUP changes the gateway used by the native redirect.
+			if (position != mForm.authgroupSelection)
+				result = LibOpenConnect.OC_FORM_RESULT_NEWGROUP;
+		}
+		saveAndStore();
+		finish(result);
 	}
 
 	@Override
 	public void onClick(DialogInterface dialog, int which) {
-		if (which == DialogInterface.BUTTON_POSITIVE) {
+		if (dialog == mAlert && which == DialogInterface.BUTTON_POSITIVE) {
 			isOK = true;
 		}
 	}
@@ -219,6 +245,7 @@ public class AuthFormHandler extends UserDialog
 		tv.setOnEditorActionListener(new TextView.OnEditorActionListener() {
 			@Override
 			public boolean onEditorAction(TextView textView, int actionId, KeyEvent keyEvent) {
+				if (!belongsToAlert(textView)) return false;
 				if (actionId == EditorInfo.IME_ACTION_DONE ||
 						(keyEvent != null &&
 								keyEvent.getKeyCode() == KeyEvent.KEYCODE_ENTER &&
@@ -237,18 +264,22 @@ public class AuthFormHandler extends UserDialog
 		return ll;
 	}
 
+	private boolean belongsToAlert(View view) {
+		return mAlert != null && view.getRootView() == mAlert.getWindow().getDecorView();
+	}
+
 	private void spinnerSelect(LibOpenConnect.FormOpt opt, int index) {
-		LibOpenConnect.FormChoice fc = opt.choices.get((int)index);
+		LibOpenConnect.FormChoice fc = opt.choices.get(index);
 		String s = fc.name != null ? fc.name : "";
 
-		if (opt.userData == null) {
-			// first run
-			opt.userData = s;
-		} else if (!s.equals(opt.userData)) {
-			opt.value = s;
-			mAlert.dismiss();
-			finish(LibOpenConnect.OC_FORM_RESULT_NEWGROUP);
-		}
+		if (s.equals(opt.userData)) return;
+		// Other authentication groups can change the rest of the form.
+		opt.userData = opt.value = s;
+		AlertDialog alert = mAlert;
+		mAlert = null;
+		alert.setOnDismissListener(null);
+		finish(LibOpenConnect.OC_FORM_RESULT_NEWGROUP);
+		alert.dismiss();
 	}
 
 	private LinearLayout newDropdown(final LibOpenConnect.FormOpt opt, int selection) {
@@ -266,15 +297,24 @@ public class AuthFormHandler extends UserDialog
 		sp.setAdapter(adapter);
 		sp.setLayoutParams(fillWidth);
 
+		// The GlobalProtect portal has a single location picker. Let the user
+		// change the selection freely and submit only on explicit confirmation.
+		boolean gateway = gatewayForm && opt == mForm.authgroupOpt;
+		if (gateway) {
+			gatewayPicker = sp;
+			if (pendingGateway >= 0) selection = pendingGateway;
+		}
 		sp.setSelection(selection);
-		spinnerSelect(opt, selection);
+		String initial = opt.choices.get(selection).name;
+		opt.userData = initial != null ? initial : "";
 
-		sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+		if (!gateway) sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
 
 			@Override
 			public void onItemSelected(AdapterView<?> parent, View view,
 					int position, long id) {
-				spinnerSelect(opt, (int)id);
+				if (belongsToAlert(parent))
+					spinnerSelect(opt, position);
 			}
 
 			@Override
@@ -365,6 +405,7 @@ public class AuthFormHandler extends UserDialog
 	}
 
 	public Object earlyReturn() {
+		if (gatewayForm) return null;
 		if (setAuthgroup()) {
 			return LibOpenConnect.OC_FORM_RESULT_NEWGROUP;
 		}
@@ -400,6 +441,7 @@ public class AuthFormHandler extends UserDialog
 	public void onStart(Context context) {
 		final AuthFormHandler h = this;
 
+		if (hasResult()) return;
 		super.onStart(context);
 		mContext = context;
 		isOK = false;
@@ -505,7 +547,13 @@ public class AuthFormHandler extends UserDialog
 	public void onStop(Context context) {
 		super.onStop(context);
 		if (mAlert != null) {
-			saveAndStore();
+			if (gatewayPicker != null) {
+				pendingGateway = gatewayPicker.getSelectedItemPosition();
+				gatewayPicker = null;
+			} else {
+				saveAndStore();
+			}
+			mAlert.setOnDismissListener(null);
 			mAlert.dismiss();
 			mAlert = null;
 		}

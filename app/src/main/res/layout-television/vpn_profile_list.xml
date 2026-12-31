@@ -74,6 +74,13 @@
             android:layout_height="wrap_content"
             android:text="@string/add_new_button" />
 
+        <TextView
+            android:id="@+id/disconnect_reason"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="8dp"
+            android:visibility="gone" />
+
         <Button
             android:id="@+id/reconnect_button"
             android:layout_width="fill_parent"

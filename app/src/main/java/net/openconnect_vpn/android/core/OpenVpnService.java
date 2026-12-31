@@ -80,6 +80,7 @@ public class OpenVpnService extends VpnService {
 	private final IBinder mBinder = new LocalBinder();
 
 	private String mUUID;
+	private static final String LAST_FAILURE = "service_last_failure";
 	private int mStartId;
 
 	private Thread mVPNThread;
@@ -229,16 +230,9 @@ public class OpenVpnService extends VpnService {
 
 		// Extract information from the intent.
 		String intentUUID = intent.getStringExtra(EXTRA_UUID);
-		if (intentUUID != null)
-			mUUID = intentUUID;
-
-		if (mUUID == null) {
-			return START_NOT_STICKY;
-		}
-		mPrefs.edit().putString("service_mUUID", mUUID).apply();
-
-		profile = ProfileManager.get(mUUID);
-		if (profile == null) {
+		if (intentUUID == null) intentUUID = mUUID;
+		VpnProfile next = intentUUID == null ? null : ProfileManager.get(intentUUID);
+		if (next == null) {
 			return START_NOT_STICKY;
 		}
 
@@ -246,7 +240,15 @@ public class OpenVpnService extends VpnService {
 
 		// stopSelfResult(most_recent_startId) will kill the service
 		// stopSelfResult(previous_startId) will not
-		mStartId = startId;
+		// Publish the new session and clear the old reason atomically with
+		// respect to recordTransportLoss() and threadDone() from the old VPN.
+		synchronized (this) {
+			mStartId = startId;
+			mUUID = intentUUID;
+			profile = next;
+			mVPN = new OpenConnectManagementThread(getApplicationContext(), profile, this);
+			mPrefs.edit().putString("service_mUUID", mUUID).remove(LAST_FAILURE).apply();
+		}
 		// Keep the VPN service alive while the user signs in outside the app.
 		if (Build.VERSION.SDK_INT >= 26) {
 			startForeground(2, new Notification.Builder(this, "vpn")
@@ -256,7 +258,6 @@ public class OpenVpnService extends VpnService {
 					.setOngoing(true).build());
 		}
 
-        mVPN = new OpenConnectManagementThread(getApplicationContext(), profile, this);
         mVPNThread = new Thread(mVPN, "OpenVPNManagementThread");
         mVPNThread.start();
 
@@ -495,6 +496,21 @@ public class OpenVpnService extends VpnService {
 
 	public String dumpLog() {
 		return mVPNLog.dump();
+	}
+
+	// Store only the failure category. The VPN service can be destroyed
+	// before the profile screen is opened again.
+	synchronized void recordTransportLoss(OpenConnectManagementThread source, boolean timedOut) {
+		if (source == mVPN)
+			mPrefs.edit().putString(LAST_FAILURE, timedOut ? "timeout" : "lost").apply();
+	}
+
+	public String getDisconnectReason() {
+		switch (mPrefs.getString(LAST_FAILURE, "")) {
+			case "timeout": return getString(R.string.gp_retry_timeout);
+			case "lost": return getString(R.string.gp_transport_lost);
+			default: return null;
+		}
 	}
 
 	public String getReconnectName() {

@@ -272,7 +272,9 @@ python3 misc/test-saml.py
 
 The suite checks profile editing, Android VPN builder lists, missing packages,
 callback parsing, POST delivery, confirmation UI and mock TLS portal/gateway
-requests. Run the additional local tunnel test on a dedicated emulator with
+requests. The first mock login selects a non-default location in the Android
+gateway picker and checks that the client connects to that gateway.
+Run the additional local tunnel test on a dedicated emulator with
 no active VPN and the default VPN permission. This temporarily authorizes the
 test app to establish a VPN for its own UID. It sends a DNS query through a
 mock GP gateway, receives an answer through a replacement TUN and sends
@@ -356,6 +358,11 @@ browser run is therefore inconclusive as a stability test.
 
 ## Gateway handoff and Android host information
 
+When the portal presents a list of locations, select a gateway and press
+**OK** to connect. Changing the selection leaves the dialog open. Cancel
+and Back discard the choice. Credential batch mode does not submit this
+picker. A saved sign-in that goes straight to the last gateway skips it.
+
 After portal SSO the client contacts the selected external gateway's prelogin
 endpoint before presenting a portal ticket. This follows the sequence in
 [gpclient's gateway login](https://github.com/yuezk/GlobalProtect-openconnect/blob/2db31ede491b1866b51fb01e57b4f4930d1b9941/apps/gpclient/src/connect/gateway.rs#L242-L300).
@@ -383,8 +390,11 @@ is still required. Signing in on an earlier build does not populate this cache.
 **Reuse last gateway** uses the saved gateway on reconnect. Turn it off to
 request the gateway list from the portal using the saved ticket. If the ticket
 is rejected the app starts a new sign-in. **Automatic reconnect** enables the
-five-minute retry window for transient errors, including time offline and
-the first fallback from ESP to HTTPS. Turning it off still permits scheduled
+five-minute retry window for transient errors. It includes awake time offline
+and the first fallback from ESP to HTTPS. Deep sleep pauses the retry timer
+without extending the saved ticket or the gateway session. On an unexpected
+disconnect during automatic recovery, the profile screen shows a message
+above Reconnect until the next connection attempt. Turning it off still permits scheduled
 rekey and intentional screen resume. Manual disconnect never initiates a new login.
 **Clear saved sign-in** removes the local ticket and key without revoking
 server sessions or signing you out of your web browser.

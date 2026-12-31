@@ -176,7 +176,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
             events.append("prelogin" if path.startswith("/global") else "gateway-prelogin")
             method, payload = ("POST", b"<form></form>") if post else ("REDIRECT", b"https://example.invalid/sign-in")
             data = base64.b64encode(payload).decode()
-            body = f"<prelogin-response><saml-auth-method>{method}</saml-auth-method><saml-request>{data}</saml-request></prelogin-response>"
+            body = f"<prelogin-response><region>US</region><saml-auth-method>{method}</saml-auth-method><saml-request>{data}</saml-request></prelogin-response>"
         elif path == "/global-protect/getconfig.esp":
             if "outage" in events:
                 events.append("redirect-ticket")
@@ -190,6 +190,12 @@ class Portal(http.server.BaseHTTPRequestHandler):
             body = ('<policy><portal-name>test</portal-name><portal-userauthcookie>gateway-ticket</portal-userauthcookie>'
                     '<gateways><external><list><entry name="127.0.0.1:18443"><description>Mock</description>'
                     '</entry></list></external></gateways></policy>')
+            if "gateway" not in events:
+                # The first SAML round must select a non-default gateway in the UI.
+                body = body.replace('<list>', '<list><entry name="127.0.0.1:1">'
+                                    '<description>Unused</description><priority-rule>'
+                                    '<entry name="Any"><priority>1</priority></entry>'
+                                    '</priority-rule></entry>')
             if events.count("gateway") == 4:
                 body = body.replace("gateway-ticket", "empty")
         elif path == "/ssl-vpn/logout.esp":

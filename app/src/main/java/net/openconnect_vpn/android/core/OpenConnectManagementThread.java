@@ -104,10 +104,11 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 
 	private final Object mMainloopLock = new Object();
 	private final GpRetryWindow retries = new GpRetryWindow();
+	private boolean retryTimedOut, routeRestoreFailed;
 	private final Handler timer = new Handler(Looper.getMainLooper());
 	private final Runnable expireRetries = () -> {
 		synchronized (mMainloopLock) {
-			if (retries.expired(SystemClock.elapsedRealtime())) stopVPN();
+			if (retryExpired()) stopVPN();
 		}
 	};
 
@@ -406,7 +407,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			synchronized (mMainloopLock) {
 				long now = SystemClock.elapsedRealtime();
 				if (handoff == null || !recovering || mRequestPause || mRequestDisconnect ||
-						retries.expired(now) || !handoff.retryDue(now)) return false;
+						retryExpired() || !handoff.retryDue(now)) return false;
 				refreshPeer = true;
 				return true;
 			}
@@ -414,11 +415,18 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 
 		@Override public void onReconnected() {
 			synchronized (mMainloopLock) {
-				if (retries.expired(SystemClock.elapsedRealtime())) stopVPN();
+				if (retryExpired()) stopVPN();
 				if (mRequestPause || refreshPeer || mRequestDisconnect) return;
 				resetRetryTimer();
 			}
-			if (!mRequestDisconnect && !refreshRoutes(false)) stopVPN();
+			if (!mRequestDisconnect && !refreshRoutes(false)) {
+				synchronized (mMainloopLock) {
+					if (!mRequestDisconnect) {
+						routeRestoreFailed = true;
+						stopVPN();
+					}
+				}
+			}
 			synchronized (mMainloopLock) {
 				if (!mRequestDisconnect && !mRequestPause && !refreshPeer && recovering) {
 					recovering = false;
@@ -453,6 +461,10 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			log("VPN setup failed (" + e.getClass().getSimpleName() + ")");
 		} finally {
 			synchronized (mMainloopLock) {
+				if (gatewayActive && (retryTimedOut || routeRestoreFailed || !mRequestDisconnect)) {
+					log(retryTimedOut ? "Automatic reconnect timed out" : "VPN transport ended unexpectedly");
+					mOpenVPNService.recordTransportLoss(this, retryTimedOut);
+				}
 				gatewayActive = false;
 				setState(STATE_DISCONNECTED);
 				resetRetryTimer();
@@ -1141,10 +1153,20 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 		}
 	}
 
-	// Guarded by mMainloopLock. Repeated notifications never extend the deadline.
+	// Guarded by mMainloopLock. A native retry can encounter the deadline
+	// before the delayed handler runs. Keep that reason across stopVPN().
+	private boolean retryExpired() {
+		if (!retries.expired()) return false;
+		if (!mRequestDisconnect) retryTimedOut = true;
+		return true;
+	}
+
 	private boolean startRetryTimer() {
-		long remaining = retries.remaining(SystemClock.elapsedRealtime());
-		if (remaining == 0) return false;
+		long remaining = retries.remaining();
+		if (remaining == 0) {
+			if (!mRequestDisconnect) retryTimedOut = true;
+			return false;
+		}
 		timer.removeCallbacks(expireRetries);
 		timer.postDelayed(expireRetries, remaining);
 		return true;
@@ -1181,7 +1203,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 	public void resume() {
 		log("RESUME");
 		synchronized (mMainloopLock) {
-			if (retries.expired(SystemClock.elapsedRealtime())) {
+			if (retryExpired()) {
 				stopVPN();
 				return;
 			}

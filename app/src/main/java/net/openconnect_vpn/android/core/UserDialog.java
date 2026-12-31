@@ -43,24 +43,25 @@ public abstract class UserDialog {
 		mPrefs = prefs;
 	}
 
-	public Object waitForResponse() {
+	public synchronized Object waitForResponse() {
 		while (mResult == null) {
-			synchronized (this) {
-				try {
-					this.wait();
-				} catch (InterruptedException e) {
-				}
+			try {
+				wait();
+			} catch (InterruptedException ignored) {
 			}
 		}
 		return mResult;
 	}
 
-	protected void finish(Object result) {
-		synchronized (this) {
-			if (mDialogUp) {
-				mResult = result;
-				this.notifyAll();
-			}
+	protected final synchronized boolean hasResult() {
+		return mResult != null;
+	}
+
+	protected synchronized void finish(Object result) {
+		// A button or spinner can be followed by a queued dismissal callback.
+		if (mDialogUp && result != null && mResult == null) {
+			mResult = result;
+			notifyAll();
 		}
 	}
 
@@ -141,19 +142,19 @@ public abstract class UserDialog {
 	}
 
 	// Render the dialog; called from the UI thread.  May not block.
-	public void onStart(Context context) {
+	public synchronized void onStart(Context context) {
 		mDialogUp = true;
 		Log.d(TAG, "rendering user dialog");
 	}
 
 	// Dismiss a pending dialog, e.g. if the Activity is being torn down.  Called from the UI thread.
-	public void onStop(Context context) {
+	public synchronized void onStop(Context context) {
 		mDialogUp = false;
 		Log.d(TAG, "tearing down user dialog");
 	}
 
 	// See if the dialog can be safely skipped based on SharedPreferences.  Called from the background thread.
-	public Object earlyReturn() {
+	public synchronized Object earlyReturn() {
 		Log.d(TAG, (mResult == null ? "not skipping" : "skipping") + " user dialog");
 		return mResult;
 	}

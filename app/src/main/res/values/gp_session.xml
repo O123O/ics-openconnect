@@ -5,7 +5,9 @@
     <string name="gp_duration">Remember for</string>
     <string name="gp_gateway">Reuse last gateway</string>
     <string name="gp_auto">Automatic reconnect</string>
-    <string name="gp_auto_hint">Retry a lost connection for up to five minutes.</string>
+    <string name="gp_auto_hint">Retry for up to five minutes. Deep sleep pauses the timer.</string>
+    <string name="gp_retry_timeout">VPN disconnected. Automatic reconnect timed out after five minutes of awake time.</string>
+    <string name="gp_transport_lost">VPN connection lost. Check the log for details.</string>
     <string name="gp_clear">Clear saved sign-in</string>
     <string name="gp_cleared">Saved sign-in cleared</string>
     <string-array name="gp_hours">

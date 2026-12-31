@@ -5,7 +5,9 @@
     <string name="gp_duration">保存时长</string>
     <string name="gp_gateway">重用上次的网关</string>
     <string name="gp_auto">自动重连</string>
-    <string name="gp_auto_hint">连接中断后，最多重试五分钟。</string>
+    <string name="gp_auto_hint">连接中断后，最多重试五分钟。设备深度休眠时暂停计时。</string>
+    <string name="gp_retry_timeout">VPN 已断开。自动重连累计五分钟后超时，深度休眠时间不计入。</string>
+    <string name="gp_transport_lost">VPN 连接已中断。请查看日志了解详情。</string>
     <string name="gp_clear">清除已保存的登录状态</string>
     <string name="gp_cleared">已清除登录状态</string>
     <string-array name="gp_hours">

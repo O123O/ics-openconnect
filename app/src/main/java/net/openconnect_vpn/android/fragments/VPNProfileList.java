@@ -185,6 +185,10 @@ public class VPNProfileList extends ListFragment {
 			@Override
 			public void onUpdate(OpenVpnService service) {
 				String profileName = service.getReconnectName();
+				TextView failure = v.findViewById(R.id.disconnect_reason);
+				String reason = profileName == null ? null : service.getDisconnectReason();
+				failure.setText(reason);
+				failure.setVisibility(reason == null ? View.GONE : View.VISIBLE);
 				if (profileName != null) {
 					mReconnectButton.setText(getString(R.string.reconnect_to, profileName));
 					if (mIsTv)

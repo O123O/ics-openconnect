@@ -1522,9 +1522,19 @@
  
  		if (timeout <= 0)
  			return ret;
-@@ -1227,11 +1390,19 @@
- 			     _("sleep %ds, remaining timeout %ds\n"),
- 			     interval, timeout);
+@@ -1223,15 +1386,29 @@
+ 				     _("Cookie is no longer valid, ending session\n"));
+ 			return ret;
+ 		}
+-		vpn_progress(vpninfo, PRG_INFO,
+-			     _("sleep %ds, remaining timeout %ds\n"),
+-			     interval, timeout);
++		if (vpninfo->android_retry_allowed)
++			vpn_progress(vpninfo, PRG_INFO, _("Retrying connection in %ds\n"), interval);
++		else
++			vpn_progress(vpninfo, PRG_INFO,
++				     _("sleep %ds, remaining timeout %ds\n"),
++				     interval, timeout);
  		poll_cmd_fd(vpninfo, interval);
 +		if (vpninfo->quit_reason)
 +			return -EIO;
@@ -1532,7 +1542,11 @@
  			return -EINTR;
  		if (vpninfo->got_pause_cmd)
  			return 0;
- 		timeout -= interval;
+-		timeout -= interval;
++		/* Android GP enforces a single uptime deadline across attempts.
++		 * A poll shortened by device suspend need not cost a full interval. */
++		if (!vpninfo->android_retry_allowed)
++			timeout -= interval;
 +		/* Yield to the Android management thread only after a failed
 +		 * attempt and its normal retry delay. It owns gateway DNS. */
 +		if (vpninfo->android_refresh_peer && vpninfo->android_refresh_peer(vpninfo->cbdata)) {
@@ -1542,7 +1556,7 @@
  		interval += vpninfo->reconnect_interval;
  		if (interval > RECONNECT_INTERVAL_MAX)
  			interval = RECONNECT_INTERVAL_MAX;
-@@ -1239,7 +1410,9 @@
+@@ -1239,7 +1416,9 @@
  
  	if (tun_up) {
  		script_config_tun(vpninfo, "reconnect");

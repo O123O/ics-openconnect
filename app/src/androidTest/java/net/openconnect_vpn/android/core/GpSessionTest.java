@@ -67,15 +67,26 @@ public class GpSessionTest {
         assertEquals("", GpSession.gateway("fake.example@wrong.example", 443));
     }
 
-    @Test public void retryDeadlineIncludesOfflineTime() {
-        GpRetryWindow window = new GpRetryWindow();
-        assertFalse(window.expired(1));
-        assertEquals(300000L, window.remaining(100));
-        assertEquals(1L, window.remaining(300099));
-        assertTrue(window.expired(300100));
-        assertEquals(0L, window.remaining(400000));
+    @Test public void retryDeadlineIncludesOfflineTimeButExcludesSuspend() {
+        class PhoneClock implements GpRetryWindow.Clock {
+            long elapsed = 100, suspended;
+            public long uptimeMillis() { return elapsed - suspended; }
+        }
+        PhoneClock clock = new PhoneClock();
+        GpRetryWindow window = new GpRetryWindow(clock);
+        assertFalse(window.expired());
+        assertEquals(300000L, window.remaining());
+        clock.elapsed += 436000;
+        clock.suspended += 400000;
+        assertFalse(window.expired());
+        assertEquals(264000L, window.remaining());
+        clock.elapsed += 263999;
+        assertEquals(1L, window.remaining());
+        clock.elapsed++;
+        assertTrue(window.expired());
+        assertEquals(0L, window.remaining());
         window.reset();
-        assertEquals(300000L, window.remaining(500000));
+        assertEquals(300000L, window.remaining());
     }
 
     @Test public void importRemovalAndProfileDeletion() throws Exception {

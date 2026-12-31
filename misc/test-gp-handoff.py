@@ -12,6 +12,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ssl = (src / 'ssl.c').read_text()
     connect = ssl[ssl.index('static int android_watch_tun'):ssl.index('int cancellable_accept')]
     peer = ssl[ssl.index('int udp_sockaddr('):ssl.index('int udp_connect(')]
+    retry = ssl[ssl.index('int ssl_reconnect('):ssl.index('int cancellable_gets(')]
     code = r'''
 #include <assert.h>
 #include <stdlib.h>
@@ -24,7 +25,12 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <arpa/inet.h>
 #include <time.h>
 struct openconnect_info {
-    int tun_fd, android_retry_allowed, android_dns, got_pause_cmd, got_cancel_cmd;
+    int tun_fd, android_dns, got_pause_cmd, got_cancel_cmd;
+    int (*android_retry_allowed)(void *), (*android_refresh_peer)(void *);
+    int reconnect_timeout, reconnect_interval, dtls_state;
+    void *dtls_pkt, *tun_pkt;
+    void (*reconnected)(void *);
+    struct protocol { int (*tcp_connect)(struct openconnect_info *); } *proto;
     int64_t android_io_deadline;
     void *cbdata, *quit_reason, *proxy;
     int ssl_fd, dtls_fd, dtls_tos_proto, dtls_tos_optname, dtls_pass_tos;
@@ -56,10 +62,35 @@ static int mockselect(int nfds, fd_set *rd, fd_set *wr, fd_set *ex, struct timev
     return 1;
 }
 #define select mockselect
-''' + connect + peer + r'''
+#define tun_is_up(v) 1
+#define openconnect_close_https(...) ((void)0)
+#define script_config_tun(...) ((void)0)
+#define free_pkt(...) ((void)0)
+#define DTLS_DISABLED 0
+#define DTLS_NOSECRET 1
+#define RECONNECT_INTERVAL_MAX 60
+static int attempts, polls;
+static int allowed(void *unused) { return attempts < 3; }
+static int fail_connect(struct openconnect_info *v) {
+    assert(++attempts <= 3);
+    return -ECONNRESET;
+}
+static void poll_cmd_fd(struct openconnect_info *v, int delay) {
+    ++polls;  /* Return immediately as if awakened early after suspend. */
+}
+''' + connect + peer + retry + r'''
 int main(void) {
+    struct protocol mock = {.tcp_connect = fail_connect};
+    struct openconnect_info gp = {.proto = &mock, .android_retry_allowed = allowed,
+                                   .reconnect_interval = 10, .reconnect_timeout = 10};
+    assert(ssl_reconnect(&gp) == -ETIMEDOUT);
+    assert(attempts == 3 && polls == 3);
+    attempts = polls = 0;
+    gp.android_retry_allowed = NULL;
+    assert(ssl_reconnect(&gp) == -ECONNRESET);
+    assert(attempts == 2 && polls == 1);
     struct openconnect_info v = {
-        .tun_fd = 10, .android_retry_allowed = 1, .android_dns = 1, .ssl_fd = -1, .dtls_fd = -1};
+        .tun_fd = 10, .android_retry_allowed = allowed, .android_dns = 1, .ssl_fd = -1, .dtls_fd = -1};
     assert(cancellable_connect(&v, 8, NULL, 0) == -ETIMEDOUT);
     assert(count == 8 && sec == 18);
     cancel = 1;

@@ -12,6 +12,7 @@ import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
 import net.openconnect_vpn.android.MainActivity;
+import net.openconnect_vpn.android.AuthFormHandler;
 import android.util.Base64;
 import org.infradead.libopenconnect.LibOpenConnect;
 import org.junit.Test;
@@ -114,6 +115,102 @@ public class SamlTest {
         }
     }
 
+    private static void chooseLocation(UiDevice device) {
+        UiObject2 spinner = device.wait(Until.findObject(By.clazz("android.widget.Spinner")), 3000);
+        assertNotNull(spinner);
+        spinner.click();
+        UiObject2 location = device.wait(Until.findObject(By.text("Mock")), 3000);
+        assertNotNull(location);
+        location.click();
+        device.waitForIdle();
+        assertTrue(device.hasObject(By.res("android", "button1")));
+    }
+
+    // Exercise the real gateway picker and native redirect. A delayed dismiss
+    // callback must never replace a confirmed selection with cancellation.
+    private static int pickGateway(LibOpenConnect.AuthForm form) {
+        Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        Context ctx = inst.getTargetContext();
+        Activity main = inst.startActivitySync(new Intent(ctx, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        UiDevice device = UiDevice.getInstance(inst);
+        AuthFormHandler picker = new AuthFormHandler(
+                ctx.getSharedPreferences("test-gateway", Context.MODE_PRIVATE), form, false, null);
+        try {
+            assertEquals("Unused", form.authgroupOpt.choices.get(form.authgroupSelection).label);
+            assertNull(picker.earlyReturn());
+            inst.runOnMainSync(() -> {
+                // Avoid the API 37 emulator's task snapshot renderer when
+                // closing the fixture activity with the gateway list visible.
+                if (android.os.Build.VERSION.SDK_INT >= 33) main.setRecentsScreenshotEnabled(false);
+                picker.onStart(main);
+            });
+            chooseLocation(device);
+            inst.runOnMainSync(() -> {
+                picker.onStop(main);
+                picker.onStart(main);
+            });
+            assertNotNull(device.wait(Until.findObject(By.text("Mock")), 3000));
+            device.findObject(By.res("android", "button1")).click();
+            assertTrue(device.wait(Until.gone(By.res("android", "button1")), 3000));
+            inst.waitForIdleSync();
+            return (Integer)picker.waitForResponse();
+        } finally {
+            inst.runOnMainSync(() -> {
+                picker.onStop(main);
+                main.finishAndRemoveTask();
+            });
+        }
+    }
+
+    @Test public void gatewayRequiresConfirmation() {
+        Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        Context ctx = inst.getTargetContext();
+        UiDevice device = UiDevice.getInstance(inst);
+        Activity main = inst.startActivitySync(new Intent(ctx, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            for (String action : new String[]{"cancel", "back", "default"}) {
+                LibOpenConnect.AuthForm form = new LibOpenConnect.AuthForm();
+                form.authID = "_portal";
+                LibOpenConnect.FormOpt opt = new LibOpenConnect.FormOpt();
+                form.authgroupOpt = opt;
+                form.opts.add(opt);
+                opt.name = "gateway";
+                opt.type = LibOpenConnect.OC_FORM_OPT_SELECT;
+                for (String label : new String[]{"Default", "Mock"}) {
+                    LibOpenConnect.FormChoice choice = new LibOpenConnect.FormChoice();
+                    choice.name = choice.label = label;
+                    opt.choices.add(choice);
+                }
+                android.content.SharedPreferences prefs = ctx.getSharedPreferences(
+                        "test-gateway-batch", Context.MODE_PRIVATE);
+                prefs.edit().putString("batch_mode", "empty_only").putString("authgroup", "Mock").apply();
+                AuthFormHandler picker = new AuthFormHandler(prefs, form, false, null);
+                assertNull(picker.earlyReturn());
+                inst.runOnMainSync(() -> {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) main.setRecentsScreenshotEnabled(false);
+                    picker.onStart(main);
+                });
+                assertNotNull(device.wait(Until.findObject(By.res("android", "button1")), 3000));
+                boolean confirm = "default".equals(action);
+                if (!confirm) chooseLocation(device);
+                if ("back".equals(action)) device.pressBack();
+                else device.findObject(By.res("android", confirm ? "button1" : "button2")).click();
+                assertTrue(device.wait(Until.gone(By.res("android", "button1")), 3000));
+                inst.waitForIdleSync();
+                assertTrue(picker.hasResult());
+                assertEquals(confirm ? LibOpenConnect.OC_FORM_RESULT_OK
+                        : LibOpenConnect.OC_FORM_RESULT_CANCELLED, picker.waitForResponse());
+                assertEquals(confirm ? "Default" : null, opt.value);
+            }
+        } finally {
+            ctx.getSharedPreferences("test-gateway-batch", Context.MODE_PRIVATE).edit().clear().apply();
+            UserDialog.clearDeferredPrefs();
+            inst.runOnMainSync(main::finishAndRemoveTask);
+        }
+    }
+
     static final class Client extends LibOpenConnect {
         final String field;
         String request;
@@ -126,6 +223,7 @@ public class SamlTest {
         public void onProgress(int level, String msg) { messages.append(msg); }
         public int onProcessAuthForm(AuthForm form) {
             if (form.authgroupOpt == null) return 1;
+            if (form.authgroupOpt.choices.size() == 2) return pickGateway(form);
             form.authgroupOpt.value = form.authgroupOpt.choices.get(0).name;
             return 0;
         }
