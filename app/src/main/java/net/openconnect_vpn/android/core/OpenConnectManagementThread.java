@@ -351,12 +351,22 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 			}
 		}
 
-		private boolean refreshRoutes() {
+		// The gateway may reassign the client IP despite preferred-ip.
+		// Replace the TUN before HIP and transport startup, without marking
+		// the session connected until native onReconnected confirms it.
+		public boolean onRebindTunnel() {
+			if (mRequestDisconnect) return false;
+			if (Build.VERSION.SDK_INT >= 33 && phoneDns != null) phoneDns.addressChanged();
+			log("Gateway changed the VPN client address, rebuilding tunnel");
+			return refreshRoutes(true);
+		}
+
+		private boolean refreshRoutes(boolean rebind) {
 			try {
 				LibOpenConnect.IPInfo ip = getIPInfo();
 				LibOpenConnect.IPInfo old = connectionInfo;
 				boolean policyChanged = destinations != null && destinations.policyChanged(old, ip);
-				if (ip.MTU != old.MTU || !Objects.equals(ip.addr, old.addr)
+				if (rebind || ip.MTU != old.MTU || !Objects.equals(ip.addr, old.addr)
 						|| !Objects.equals(ip.addr6, old.addr6) || !Objects.equals(ip.netmask, old.netmask)
 						|| !Objects.equals(ip.netmask6, old.netmask6) || !Objects.equals(ip.domain, old.domain)
 						|| !ip.DNS.equals(old.DNS) || !ip.splitIncludes.equals(old.splitIncludes)
@@ -369,8 +379,8 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 					connectionInfo = ip;
 					if (!replaceTunnel()) return false;
 				}
-				// The gateway can change only its idle timeout.
-				publishIPInfo();
+				// Only publish after the transport is established.
+				if (!rebind) publishIPInfo();
 				return true;
 			} catch (Exception failed) {
 				log("Could not update VPN routing after reconnect");
@@ -405,7 +415,7 @@ public class OpenConnectManagementThread implements Runnable, OpenVPNManagement 
 				if (mRequestPause || refreshPeer || mRequestDisconnect) return;
 				resetRetryTimer();
 			}
-			if (!mRequestDisconnect && !refreshRoutes()) stopVPN();
+			if (!mRequestDisconnect && !refreshRoutes(false)) stopVPN();
 			synchronized (mMainloopLock) {
 				if (!mRequestDisconnect && !mRequestPause && !refreshPeer && recovering) {
 					recovering = false;

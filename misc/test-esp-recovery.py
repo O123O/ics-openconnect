@@ -42,7 +42,7 @@ struct vpn {
     int (*android_retry_allowed)(void *);
     void *cbdata;
     const char *quit_reason;
-    int got_pause_cmd, trojan_interval;
+    int got_pause_cmd, trojan_interval, android_rebind_pending;
     time_t new_dtls_started, last_trojan;
     struct { time_t last_tx; } dtls_times;
 };
@@ -51,6 +51,7 @@ static void close_udp(struct vpn *v) { v->dtls_state = DTLS_SLEEPING; }
 static void probe(struct vpn *v) { assert(v->udp_probes_sent == ++sends); }
 #define openconnect_info vpn
 static int hip;
+static int android_replace_tun(struct vpn *v) { assert(0); return -EIO; }
 static int gpst_get_config(struct vpn *v) { v->dtls_state = DTLS_SECRET; return 0; }
 static int check_and_maybe_submit_hip_report(struct vpn *v) { return hip; }
 static int gpst_connect(struct vpn *v) { return 0; }

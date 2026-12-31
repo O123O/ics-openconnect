@@ -97,7 +97,7 @@
  	SET_STRING_END();
  	return ret;
  }
-@@ -1641,3 +1689,170 @@
+@@ -1641,3 +1689,177 @@
  
  	return ret;
  }
@@ -148,7 +148,8 @@
 +	return ret;
 +}
 +
-+extern void gpst_android_set_retry_check(struct openconnect_info *, int (*)(void *), int (*)(void *));
++extern void gpst_android_set_retry_check(struct openconnect_info *, int (*)(void *), int (*)(void *),
++					 int (*)(void *));
 +
 +extern int gpst_android_update_peer(struct openconnect_info *, const void *, int);
 +
@@ -196,12 +197,18 @@
 +	return android_retry_callback(privdata, "onRefreshPeer");
 +}
 +
++static int android_rebind_tun(void *privdata)
++{
++	return android_retry_callback(privdata, "onRebindTunnel");
++}
++
 +JNIEXPORT void JNICALL Java_net_openconnect_1vpn_android_core_GpSession_watchRetries(
 +	JNIEnv *env, jclass cls, jobject client)
 +{
 +	struct libctx *ctx = getctx(env, client);
 +	if (ctx)
-+		gpst_android_set_retry_check(ctx->vpninfo, android_retry_allowed, android_refresh_peer);
++		gpst_android_set_retry_check(ctx->vpninfo, android_retry_allowed, android_refresh_peer,
++					     android_rebind_tun);
 +}
 +
 +typedef int (*dns_cb)(void *, unsigned char *, int, int, int, int);
@@ -871,7 +878,54 @@
  	} else if (ret == 0)
  		vpn_progress(vpninfo, PRG_DEBUG,
  					 _("Gateway says no HIP report submission is needed.\n"));
-@@ -1105,9 +1178,25 @@
+@@ -1071,6 +1144,34 @@
+ 	return ret;
+ }
+ 
++/* No queued packets or partial writes may cross a client IP change.
++ * The VPN thread is between getconfig and HIP, before ESP or TLS resumes. */
++static int android_replace_tun(struct openconnect_info *vpninfo)
++{
++	struct pkt *pkt;
++	int old_fd = vpninfo->tun_fd;
++
++	vpninfo->android_dns_retry = NULL;
++	while ((pkt = dequeue_packet(&vpninfo->incoming_queue)))
++		free_pkt(vpninfo, pkt);
++	while ((pkt = dequeue_packet(&vpninfo->outgoing_queue)))
++		free_pkt(vpninfo, pkt);
++	if (vpninfo->current_ssl_pkt != &dpd_pkt)
++		free_pkt(vpninfo, vpninfo->current_ssl_pkt);
++	vpninfo->current_ssl_pkt = NULL;
++	free_pkt(vpninfo, vpninfo->cstp_pkt);
++	vpninfo->cstp_pkt = NULL;
++	free_pkt(vpninfo, vpninfo->tun_pkt);
++	vpninfo->tun_pkt = NULL;
++	if (!vpninfo->android_rebind_tun(vpninfo->cbdata) ||
++	    vpninfo->tun_fd == old_fd || !tun_is_up(vpninfo)) {
++		vpninfo->quit_reason = "Failed to apply new VPN client address";
++		return -EIO;
++	}
++	vpninfo->android_rebind_pending = 0;
++	return 0;
++}
++
+ int gpst_setup(struct openconnect_info *vpninfo)
+ {
+ 	int ret;
+@@ -1083,6 +1184,11 @@
+ 	ret = gpst_get_config(vpninfo);
+ 	if (ret)
+ 		goto out;
++	if (vpninfo->android_rebind_pending) {
++		ret = android_replace_tun(vpninfo);
++		if (ret)
++			goto out;
++	}
+ 
+ 	/* Always check HIP after getting configuration */
+ 	ret = check_and_maybe_submit_hip_report(vpninfo);
+@@ -1105,9 +1211,25 @@
  	ret = gpst_connect(vpninfo);
  
  out:
@@ -897,7 +951,7 @@
  int gpst_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
  {
  	int ret;
-@@ -1125,6 +1214,8 @@
+@@ -1125,6 +1247,8 @@
  		vpn_progress(vpninfo, PRG_INFO,
  			     _("ESP tunnel connected; exiting HTTPS mainloop.\n"));
  		vpninfo->dtls_state = DTLS_ESTABLISHED;
@@ -906,7 +960,7 @@
  		/* Now that we are connected, let's ensure timeout is less than
  		 * or equal to DTLS DPD/keepalive else we might over sleep, eg
  		 * if timeout is set to DTLS attempt period from ESP mainloop,
-@@ -1152,11 +1243,28 @@
+@@ -1152,11 +1276,28 @@
  		vpn_progress(vpninfo, PRG_ERR,
  				     _("Failed to connect ESP tunnel; using HTTPS instead.\n"));
  		/* XX: gpst_connect does nothing if ESP is enabled and has secrets */
@@ -936,7 +990,7 @@
  		break;
  	case DTLS_NOSECRET:
  		/* HTTPS tunnel already started, or getconfig.esp did not provide any ESP keys */
-@@ -1166,7 +1274,7 @@
+@@ -1166,7 +1307,7 @@
  	}
  
  	if (vpninfo->ssl_fd == -1)
@@ -945,7 +999,7 @@
  
  	while (readable) {
  		/* Some servers send us packets that are larger than
-@@ -1304,14 +1412,27 @@
+@@ -1304,14 +1445,27 @@
  		 * if needed.
  		 */
  		openconnect_close_https(vpninfo, 0);
@@ -974,7 +1028,7 @@
  			vpninfo->quit_reason = "GPST connect failed";
  		return ret;
  	}
-@@ -1320,18 +1441,26 @@
+@@ -1320,18 +1474,26 @@
  	case KA_REKEY:
  	do_rekey:
  		vpn_progress(vpninfo, PRG_INFO, _("GlobalProtect rekey due\n"));
@@ -1002,7 +1056,7 @@
  		if (vpninfo->proto->udp_setup)
  			vpninfo->proto->udp_setup(vpninfo);
  		return 1;
-@@ -1387,7 +1516,8 @@
+@@ -1387,7 +1549,8 @@
  		if (!strcasecmp(hname, "saml-username")) {
  			free(vpninfo->sso_username);
  			vpninfo->sso_username = strdup(hval);
@@ -1012,14 +1066,15 @@
  			   !strcasecmp(hname, "portal-userauthcookie")) {
  			free(vpninfo->sso_token_cookie);
  			free(vpninfo->sso_cookie_value);
-@@ -1601,3 +1731,10 @@
+@@ -1601,3 +1764,11 @@
  	}
  }
  #endif /* HAVE_ESP */
 +
 +void gpst_android_set_retry_check(struct openconnect_info *vpninfo, int (*check)(void *),
-+				  int (*refresh)(void *))
++				  int (*refresh)(void *), int (*rebind)(void *))
 +{
++	vpninfo->android_rebind_tun = rebind;
 +	vpninfo->android_retry_allowed = check;
 +	vpninfo->android_refresh_peer = refresh;
 +}
@@ -1033,12 +1088,14 @@
  
  #define REDIR_TYPE_NONE		0
  #define REDIR_TYPE_NEWHOST	1
-@@ -643,6 +644,13 @@
+@@ -643,6 +644,15 @@
  
  	int disable_ipv6;
  	int reconnect_timeout;
 +	int (*android_retry_allowed)(void *);
 +	int (*android_refresh_peer)(void *);
++	int (*android_rebind_tun)(void *);
++	int android_rebind_pending;
 +	int64_t android_io_deadline;
 +	int (*android_dns)(void *, unsigned char *, int, int, int, int);
 +	int android_virtual_dns;
@@ -1047,7 +1104,7 @@
  	int reconnect_interval;
  	int dtls_attempt_period;
  	int udp_probes_sent;
-@@ -1516,6 +1524,9 @@
+@@ -1516,6 +1526,9 @@
  
  /* mainloop.c */
  int tun_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable, int did_work);
@@ -1329,7 +1386,7 @@
  int udp_connect(struct openconnect_info *vpninfo)
  {
  	int fd, sndbuf;
-@@ -1212,9 +1365,17 @@
+@@ -1212,9 +1365,19 @@
  	while (1) {
  		if (tun_up)
  			script_config_tun(vpninfo, "attempt-reconnect");
@@ -1338,6 +1395,8 @@
 +		android_gp_begin_io(vpninfo);
  		ret = vpninfo->proto->tcp_connect(vpninfo);
 +		vpninfo->android_io_deadline = 0;
++		if (vpninfo->quit_reason)
++			return -EIO;
 +		if (vpninfo->android_retry_allowed && vpninfo->got_pause_cmd)
 +			return 0;
  		if (!ret)
@@ -1347,7 +1406,7 @@
  
  		if (timeout <= 0)
  			return ret;
-@@ -1227,11 +1388,19 @@
+@@ -1227,11 +1390,19 @@
  			     _("sleep %ds, remaining timeout %ds\n"),
  			     interval, timeout);
  		poll_cmd_fd(vpninfo, interval);
@@ -1367,7 +1426,7 @@
  		interval += vpninfo->reconnect_interval;
  		if (interval > RECONNECT_INTERVAL_MAX)
  			interval = RECONNECT_INTERVAL_MAX;
-@@ -1239,7 +1408,9 @@
+@@ -1239,7 +1410,9 @@
  
  	if (tun_up) {
  		script_config_tun(vpninfo, "reconnect");
@@ -1784,3 +1843,28 @@
  			fd_set rd_set, wr_set;
  			int maxfd = ssl_sock;
  
+--- a/library.c
++++ b/library.c
+@@ -524,6 +524,22 @@
+ 		}
+ 	}
+ 
++	/* Android can replace an active TUN synchronously. A GP gateway may
++	 * assign a new client address despite receiving preferred-ip. Keep
++	 * the existing checks for other clients and missing address families. */
++	if (vpninfo->proto->proto == PROTO_GPST && vpninfo->android_rebind_tun &&
++	    tun_is_up(vpninfo) && (!vpninfo->ip_info.addr || ip_info->addr) &&
++	    (!vpninfo->ip_info.addr6 || ip_info->addr6)) {
++		const struct oc_ip_info *old = &vpninfo->ip_info;
++		if (strcmp(old->addr ?: "", ip_info->addr ?: "") ||
++		    strcmp(old->addr6 ?: "", ip_info->addr6 ?: "") ||
++		    strcmp(old->netmask ?: "", ip_info->netmask ?: "") ||
++		    strcmp(old->netmask6 ?: "", ip_info->netmask6 ?: "")) {
++			vpninfo->android_rebind_pending = 1;
++			goto after_ip_checks;
++		}
++	}
++
+ 	if (vpninfo->ip_info.addr) {
+ 		if (!ip_info->addr || strcmp(ip_info->addr, vpninfo->ip_info.addr)) {
+ 			vpn_progress(vpninfo, PRG_ERR,

@@ -1,5 +1,8 @@
 package net.openconnect_vpn.android.core;
 
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import androidx.test.platform.app.InstrumentationRegistry;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -31,6 +34,33 @@ public class SplitDnsTest {
             sum = (sum & 65535) + (sum >> 16);
         }
         assertEquals(65535, sum);
+    }
+
+    @Test public void discardOnlyRepliesFromAnOldClientAddress() throws Exception {
+        Message question = new Message(dns("printer.local", false, Type.A));
+        ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+        try (ParcelFileDescriptor reader = pipe[0]; ParcelFileDescriptor writer = pipe[1];
+             SplitDns split = new SplitDns(InstrumentationRegistry.getInstrumentation().getTargetContext(),
+                     WifiMdns.parseHosts("printer.local=10.0.2.51"))) {
+            split.attach(writer, 1400);
+            for (boolean changed : new boolean[]{true, false}) {
+                DnsHistory history = new DnsHistory();
+                long now = SystemClock.elapsedRealtime();
+                synchronized (split) {
+                    // Hold delivery until after the descriptor swap. Reuse the
+                    // same fd to exercise the address check independently.
+                    assertTrue(split.resolve(request(false, question), 20, question,
+                            question.toWire(), history, now));
+                    if (changed) split.addressChanged();
+                    split.attach(writer, 1400);
+                }
+                String events;
+                while ((events = history.snapshot(SystemClock.elapsedRealtime())).contains("NO REPLY OBSERVED")
+                        && SystemClock.elapsedRealtime() - now < 2000) Thread.sleep(10);
+                assertFalse(events, events.contains("NO REPLY OBSERVED"));
+                assertEquals(events, changed, events.contains("DROPPED"));
+            }
+        }
     }
 
     @Test public void replyHeadersAndChecksums() throws Exception {

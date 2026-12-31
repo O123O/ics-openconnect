@@ -118,6 +118,7 @@ public class SamlTest {
         final String field;
         String request;
         int logins, retries;
+        public boolean onRebindTunnel() { throw new AssertionError("No active TUN"); }
         public boolean onRefreshPeer() { return false; }
         public boolean onRetryAllowed() { retries++; return false; }
         StringBuilder messages = new StringBuilder();

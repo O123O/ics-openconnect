@@ -33,16 +33,20 @@ public class TunnelTest {
     private final boolean stall = "true".equals(InstrumentationRegistry.getArguments().getString("stall"));
     private CountDownLatch retry = new CountDownLatch(1);
     private final CountDownLatch restored = new CountDownLatch(1);
-    private int refreshes;
+    private int refreshes, rebinds;
+    private volatile String clientAddress = CLIENT;
+    private String clientAddress6 = "2001:db8::5";
+    private final boolean rejectRebind = "true".equals(InstrumentationRegistry.getArguments().getString("rejectRebind"));
+    private final boolean renumber = "true".equals(InstrumentationRegistry.getArguments().getString("renumber"));
     private volatile long cancelledAt;
     private final String resolver = virtual ? "198.18.0.2" : DNS;
 
     private final class Client extends LibOpenConnect {
-        final DestinationRules rules = rules(!virtual, virtual);
+        DestinationRules rules = rules(!virtual, virtual);
         boolean install() throws Exception {
             android.net.VpnService.Builder b = service.new Builder();
             b.addAllowedApplication(ctx.getPackageName());
-            b.addAddress(CLIENT, 32).addAddress("2001:db8::5", 128).setMtu(1400);
+            b.addAddress(clientAddress, 32).addAddress(clientAddress6, 128).setMtu(1400);
             rules.apply(b);
             ParcelFileDescriptor old = tun;
             tun = b.establish();
@@ -62,6 +66,17 @@ public class TunnelTest {
         }
         public int onProcessAuthForm(AuthForm form) { return 1; }
         public void onProgress(int level, String text) {}
+        public boolean onRebindTunnel() {
+            IPInfo current = getIPInfo();
+            if (split != null) split.addressChanged();
+            clientAddress = current.addr;
+            clientAddress6 = current.addr6;
+            rebinds++;
+            if (rejectRebind) return false;
+            assertEquals(java.util.Collections.singletonList(DNS), current.DNS);
+            rules = rules.refreshed(current, SystemClock.elapsedRealtime());
+            try { return install(); } catch (Exception e) { throw new AssertionError(e); }
+        }
         public boolean onRefreshPeer() { refreshes++; return true; }
         public boolean onRetryAllowed() { retry.countDown(); return true; }
         public void onReconnected() { restored.countDown(); }
@@ -77,7 +92,7 @@ public class TunnelTest {
     private void connectDns(DatagramSocket socket, InetAddress peer) throws Exception {
         vpnNetwork().bindSocket(socket);
         socket.connect(peer, 53);
-        assertEquals(CLIENT, socket.getLocalAddress().getHostAddress());
+        assertEquals(clientAddress, socket.getLocalAddress().getHostAddress());
         socket.setSoTimeout(4000);
     }
 
@@ -333,11 +348,21 @@ public class TunnelTest {
             assertTrue(client.install());
             client.rules.startWatching(client, splitEnabled);
             if (handoff) changeGateway(client);
+            if (rejectRebind) {
+                assertTrue(client.mainloop(30, 1) < 0);
+                assertEquals(1, rebinds);
+                assertEquals(1, refreshes);
+                assertEquals(1, restored.getCount());
+                return;
+            }
             // A due timer must fire once and disarm while no addresses are installed.
             DestinationRules.scheduleExpiry(client, SystemClock.elapsedRealtime() + 100);
             FutureTask<Boolean> traffic = new FutureTask<>(() -> {
                 try {
-                    if (handoff) assertTrue(restored.await(5, TimeUnit.SECONDS));
+                    if (handoff) assertTrue("transport was not restored", restored.await(5, TimeUnit.SECONDS));
+                    assertEquals(renumber ? 1 : 0, rebinds);
+                    assertEquals(renumber ? "192.0.2.6" : CLIENT, clientAddress);
+                    assertEquals(renumber && virtual ? "2001:db8::6" : "2001:db8::5", clientAddress6);
                     Thread.sleep(500);
                     if (mdns) {
                         InetAddress[] resolved = vpnNetwork().getAllByName("office-printer.local");

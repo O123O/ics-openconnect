@@ -9,7 +9,9 @@ if not serial.startswith("emulator-"):
 adb = ["adb", "-s", serial]
 events = []
 stall = "--stall" in sys.argv
-handoff = "--handoff" in sys.argv or stall
+reject_rebind = "--reject-rebind" in sys.argv
+renumber = "--renumber" in sys.argv or reject_rebind
+handoff = "--handoff" in sys.argv or stall or renumber
 mdns = "--mdns" in sys.argv or handoff
 split_dns = "--split-dns" in sys.argv or mdns
 virtual_dns = "--virtual-dns" in sys.argv
@@ -25,6 +27,8 @@ def checksum(data):
 
 class GatewayServer(http.server.HTTPServer):
     configs = 0
+    address = "192.0.2.5"
+    address6 = "2001:db8::5"
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -91,6 +95,9 @@ class Portal(http.server.BaseHTTPRequestHandler):
             pkt = self.rfile.read(int.from_bytes(hdr[6:8], "big"))
             if len(pkt) < 28 or pkt[0] != 0x45 or pkt[9] not in (6, 17):
                 continue
+            if renumber and pkt[12:16] != bytes(map(int, self.server.address.split("."))):
+                events.append("old-source-address")
+                break
             if pkt[16:20] == bytes([203, 0, 113, 25]) and pkt[28:] == bytes([42]):
                 events.append("routed")
                 break
@@ -220,18 +227,27 @@ class Portal(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"<response>")
                 self.close_connection = True
                 return
-            body = ("<response><ip-address>192.0.2.5</ip-address><gw-address>127.0.0.1</gw-address>"
+            if renumber and self.server.configs > 1:
+                assert form["preferred-ip"] == [self.server.address]
+                self.server.address = "192.0.2.6"
+                if virtual_dns:
+                    self.server.address6 = "2001:db8::6"
+            body = (f"<response><ip-address>{self.server.address}</ip-address><gw-address>127.0.0.1</gw-address>"
+                    f"<ip-address-v6>{self.server.address6}</ip-address-v6>"
+                    "<dns><member>192.0.2.53</member></dns>"
                     "<unknown-field>private-marker</unknown-field>"
                     "<exclude-split-tunneling-domain><member>*.skip.example.org</member>"
                     "<member>port.example.org:443</member></exclude-split-tunneling-domain>"
                     "<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url></response>")
         elif path == "/ssl-vpn/hipreportcheck.esp":
+            if reject_rebind and self.server.configs > 1:
+                events.append("unexpected-hip")
             self.server.checksum = form["md5"][0]
             body = "<response><hip-report-needed>yes</hip-report-needed></response>"
         elif path == "/ssl-vpn/hipreport.esp":
             report = ET.fromstring(form["report"][0])
             assert report.findtext("md5-sum") == self.server.checksum
-            assert report.findtext("ip-address") == "192.0.2.5"
+            assert report.findtext("ip-address") == self.server.address
             assert report.findtext("host-id") == "test-profile"
             assert report.findtext("user-name") == "alice"
             assert report.findtext("domain") == "domain"
@@ -265,6 +281,10 @@ with tempfile.TemporaryDirectory() as tmp, GatewayServer(("127.0.0.1", 0), Porta
             extra += ["-e", "splitDns", "true"]
         if stall:
             extra += ["-e", "stall", "true"]
+        if reject_rebind:
+            extra += ["-e", "rejectRebind", "true"]
+        if renumber:
+            extra += ["-e", "renumber", "true"]
         if handoff:
             extra += ["-e", "handoff", "true"]
         if mdns:
@@ -273,6 +293,9 @@ with tempfile.TemporaryDirectory() as tmp, GatewayServer(("127.0.0.1", 0), Porta
             "net.openconnect_vpn.android.gpsaml.test/androidx.test.runner.AndroidJUnitRunner"],
             text=True, timeout=95 if stall else 70)
         print(result)
+        if reject_rebind:
+            assert "OK (1 test)" in result and events == ["gateway-prelogin", "gateway"], events
+            sys.exit(0)
         if routes:
             outside = [] if split_dns else ["public-query"]
             if virtual_dns:

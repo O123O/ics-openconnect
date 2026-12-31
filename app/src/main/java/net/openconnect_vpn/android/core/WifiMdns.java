@@ -151,7 +151,7 @@ final class WifiMdns implements AutoCloseable {
         cancelPending();
     }
 
-    private void cancelPending() {
+    void cancelPending() {
         for (Lookup lookup : new ArrayList<>(pending.values())) {
             lookup.cancelled = true;
             MulticastSocket socket = lookup.socket;

@@ -300,6 +300,10 @@ queue with 80 packets, check a local hostname during retries and restore
 the session over IPv4. They also require working network DNS for example.com.
 The longer `--stall` test adds truncated HTTP bodies and a silent server at
 the TLS handshake, tunnel startup and logout.
+The `--renumber` tests change the assigned tunnel address on reconnect and
+check that no traffic from the old address reaches the gateway. With Virtual
+DNS enabled, the fixture changes both IPv4 and IPv6. The `--reject-rebind`
+test checks that a failed tunnel replacement stops recovery before HIP.
 
 ```sh
 (
@@ -317,6 +321,9 @@ the TLS handshake, tunnel startup and logout.
     python3 misc/test-saml.py --handoff
     python3 misc/test-saml.py --virtual-dns --handoff
     python3 misc/test-saml.py --virtual-dns --stall
+    python3 misc/test-saml.py --renumber
+    python3 misc/test-saml.py --virtual-dns --renumber
+    python3 misc/test-saml.py --reject-rebind
 )
 ```
 
@@ -378,6 +385,12 @@ and vice versa. The gateway hostname, ports and authenticated session are
 preserved. If the first address fails, the app tries alternate answers and
 refreshes DNS at increasing intervals during recovery. There are no periodic
 gateway lookups on a healthy tunnel.
+
+The gateway can also assign a new client IP during reconnect. The app
+discards packets queued for the old address, reapplies the profile's app
+selection, routes and DNS settings, and replaces the Android VPN interface
+before traffic resumes. Existing TCP connections may need to reconnect
+after the address changes. If Android refuses the replacement, the VPN stops.
 
 During recovery, TCP connection attempts have an eight-second limit within
 a 20-second deadline for the entire attempt, including TLS and tunnel setup.

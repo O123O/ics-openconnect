@@ -24,6 +24,7 @@ import org.xbill.DNS.Section;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -37,9 +38,10 @@ final class SplitDns implements AutoCloseable {
     private final Handler handler;
     private final WifiMdns mdns;
     private final Semaphore slots = new Semaphore(128);
-    private final Set<CancellationSignal> active = new HashSet<>();
+    private final Set<Runnable> active = new HashSet<>();
     private Network uplink;
     private long generation;
+    private volatile long addressGeneration;
     private ParcelFileDescriptor tunnel;
     private int mtu;
 
@@ -84,6 +86,23 @@ final class SplitDns implements AutoCloseable {
         }
     }
 
+    // Route-only TUN replacements can still deliver outstanding replies.
+    // A new client IP must never receive a reply addressed to its predecessor.
+    synchronized void addressChanged() {
+        addressGeneration++;
+        tunnel = null;
+        // Called on the sole TUN reader, so this runs before lookups from
+        // the replacement descriptor. Keep the current Wi-Fi link metadata.
+        handler.post(() -> {
+            if (mdns != null) mdns.cancelPending();
+            cancelActive();
+        });
+    }
+
+    private void cancelActive() {
+        for (Runnable cancel : new ArrayList<>(active)) cancel.run();
+    }
+
     // Switch descriptors before closing the old one. A late answer must never use a recycled fd.
     synchronized void attach(ParcelFileDescriptor current, int mtu) {
         tunnel = current;
@@ -95,8 +114,7 @@ final class SplitDns implements AutoCloseable {
         manager.unregisterNetworkCallback(callback);
         handler.post(() -> {
             if (mdns != null) mdns.close();
-            for (CancellationSignal signal : active) signal.cancel();
-            active.clear();
+            cancelActive();
             worker.quit();
         });
     }
@@ -109,10 +127,11 @@ final class SplitDns implements AutoCloseable {
             history.finish(event, now, DnsHistory.DROPPED);
             return false;
         }
+        long address = addressGeneration;
         if (!handler.post(() -> {
             // The initial network callback may still be in flight at tunnel startup.
-            if (uplink == null) handler.postDelayed(() -> start(packet, udp, question, wire, history, event, local), 250);
-            else start(packet, udp, question, wire, history, event, local);
+            if (uplink == null) handler.postDelayed(() -> start(packet, udp, question, wire, history, event, local, address), 250);
+            else start(packet, udp, question, wire, history, event, local, address);
         })) {
             slots.release();
             history.finish(event, now, DnsHistory.DROPPED);
@@ -122,10 +141,9 @@ final class SplitDns implements AutoCloseable {
     }
 
     private void start(byte[] packet, int udp, Message question, byte[] wire, DnsHistory history,
-                       long event, boolean local) {
+                       long event, boolean local, long address) {
         long started = generation;
         CancellationSignal signal = new CancellationSignal();
-        active.add(signal);
         class Lookup implements DnsResolver.Callback<byte[]>, Runnable {
             @Override public void run() {
                 signal.cancel();
@@ -135,15 +153,16 @@ final class SplitDns implements AutoCloseable {
             @Override public void onAnswer(byte[] answer, int code) { finish(answer); }
 
             void finish(byte[] answer) {
-                if (!active.remove(signal)) return;
+                if (!active.remove(this)) return;
                 handler.removeCallbacks(this);
                 slots.release();
-                int outcome = deliver(packet, udp, question, started == generation ? answer : null);
+                int outcome = deliver(packet, udp, question, started == generation ? answer : null, address);
                 history.finish(event, SystemClock.elapsedRealtime(), outcome);
             }
         }
         Lookup lookup = new Lookup();
-        if (uplink == null) {
+        active.add(lookup);
+        if (address != addressGeneration || uplink == null) {
             lookup.finish(null);
             return;
         }
@@ -157,8 +176,8 @@ final class SplitDns implements AutoCloseable {
         }
     }
 
-    private synchronized int deliver(byte[] original, int udp, Message question, byte[] answer) {
-        if (tunnel == null) return DnsHistory.DROPPED;
+    private synchronized int deliver(byte[] original, int udp, Message question, byte[] answer, long address) {
+        if (tunnel == null || address != addressGeneration) return DnsHistory.DROPPED;
         Response response = buildResponse(original, udp, question, answer, mtu);
         byte[] reply = response.packet;
         try {
